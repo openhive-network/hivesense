@@ -111,3 +111,43 @@ verification:
 
 # Capability grants for target-side code. Empty until this project needs one.
 capabilities: []
+
+# The images CI's build_images job builds (scripts/build_images.sh), published by
+# AIDEV on every promote to branches.integration as `<repository>:<short-sha>`, the
+# tag CI pushes and the stack harness resolves. CI's `latest` and protected-tag
+# version tags stay with CI's develop/tag flow. Each image's `inputs` are what its
+# Dockerfile COPYs, plus .dockerignore, which filters the context (the Dockerfile
+# is always an input and pins the base image); a promote that changes none of them
+# re-tags the previous digest instead of building. The commit is not a build arg,
+# which would rebuild on every promote: `stamp_env` writes it into the main image's
+# config as HIVESENSE_GIT_HASH, which install_app.sh records for /version (#45).
+# API_VERSION keeps the Dockerfile default `dev` (CI: `git describe --tags`).
+publish:
+  images:
+    - name: hivesense
+      repository: registry.gitlab.syncad.com/hive/hivesense
+      dockerfile: Dockerfile
+      context: .
+      target: full
+      inputs: [.dockerignore, endpoints/**, db/**, scripts/install_app.sh, scripts/uninstall_app.sh, scripts/process_blocks.sh, scripts/hivesense_block_processor.py, scripts/matrix_handler.sh, docker/scripts/docker-entrypoint.sh, docker/scripts/block-processing-healthcheck.sh]
+      stamp_env: {HIVESENSE_GIT_HASH: "${AIDEV_COMMIT_SHA}"}
+    - name: postgrest-rewriter
+      repository: registry.gitlab.syncad.com/hive/hivesense/postgrest-rewriter
+      dockerfile: Dockerfile.rewriter
+      context: .
+      target: with_tag
+      inputs: [.dockerignore, docker/hivesense_nginx.conf.template, rewrite_rules.conf, rpc_arguments.lua, docker/rewriter_entrypoint.sh]
+    - name: syncer
+      repository: registry.gitlab.syncad.com/hive/hivesense/syncer
+      dockerfile: Dockerfile.syncer
+      context: .
+      inputs: [.dockerignore, scripts/sync_embeddings.py]
+    - name: pca
+      repository: registry.gitlab.syncad.com/hive/hivesense/pca
+      dockerfile: Dockerfile.pca
+      context: .
+      inputs: [.dockerignore, scripts/run_pca.py, scripts/recall.py, scripts/convert_embeddings.py]
+  # No `stable`: branches declares none, and develop -> master stays the project's.
+  channels:
+    integration: integration
+  credentials: hive-registry
