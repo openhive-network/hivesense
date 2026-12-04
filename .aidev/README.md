@@ -116,7 +116,7 @@ pending waits for it, since moving the source branch would cancel it.
 ## The HAF test stack (`test-stack.compose.yml`)
 
 `haf`: the HAF testnet image CI resolves for `UPSTREAM_BRANCH` `develop` (HAF commit
-`2712c138`, with the 4-argument `hive.app_register` and `hive.app_set_health_function` of haf#474 and the health-function check of haf#454), started empty with the `sleep_infinity` maintenance script. It already
+`a0a94e3d`, pinned as `pin-a0a94e3d`, with the 4-argument `hive.app_register` and `hive.app_set_health_function` of haf#474 and the health-function check of haf#454), started empty with the `sleep_infinity` maintenance script. It already
 carries pgvector, plpython3u and the python `tokenizers` / `pysbd` modules hivesense's
 SQL imports. Then one-shot services install hivesense's dependencies in the order
 `docker/ci/compose.yml` does: `haf-init` (`hive.initialize_extension_data()`, what hived
@@ -131,8 +131,8 @@ the hivemind of `x-hivemind-votes-mode-image`, whose `create_bridge_post_object`
 has `_votes_mode` (hivemind d87d0e714), for the `votes-mode` check; `ready` also
 waits for its hivemind install. The main `haf` keeps the release hivemind, so
 `embed-search` still covers the full-post endpoints on a hivemind without the mode. No
-hivemind release has it yet: the pin is a develop build, tagged by its 8-char
-commit (`7061b7db`, hivemind develop `7061b7db1e294d1f74c45b7ae10a65cc9ca7eacb`).
+hivemind release has it yet: the pin is a develop build (hivemind develop
+`9c1687d2`), pinned as `pin-9c1687d2` for the reason the HAF pin is (below).
 Re-pin it to the first release that has `_votes_mode`; once `x-apps-release`
 reaches such a release, `haf` itself has it and the variant can go.
 
@@ -161,8 +161,10 @@ the `quick` slot when `x-haf-upstream-branch` differs from `.gitlab-ci.yml`'s
 `UPSTREAM_BRANCH`, when a release tag differs from `x-apps-release`, or when
 `x-apps-release` differs from a release `UPSTREAM_BRANCH`, naming each stale image.
 When it moves, re-pin all four images together: HAF to
-`registry.gitlab.syncad.com/hive/haf/testnet:<new HAF commit, 8 chars>@<its linux/amd64
-digest>` with `x-haf-upstream-branch` set to the branch, the others to
+`registry.gitlab.syncad.com/hive/haf/testnet:pin-<new HAF commit, 8 chars>@<its linux/amd64
+digest>`, as `aidev image pin registry.gitlab.syncad.com/hive/haf/testnet:<commit>` prints it
+(the registry cleanup deletes a bare commit tag after 7 days, digest and all, and keeps
+`pin-` tags; the votes-mode hivemind is pinned the same way), with `x-haf-upstream-branch` set to the branch, the others to
 `<repo>:<release>@<digest>` with `x-apps-release` set to the release. (A newer HAF commit on the same
 branch isn't detected: that needs the registry.)
 
