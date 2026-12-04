@@ -20,12 +20,15 @@
 # `docker compose up --wait` waits for.
 #
 # Pins: HAF testnet is what find_haf_image resolves for UPSTREAM_BRANCH develop
-# (hive/haf/testnet:2712c138, with haf#454's app health functions and haf#474's
+# (hive/haf/testnet a0a94e3d, with haf#454's app health functions and haf#474's
 # 4-argument hive.app_register and hive.app_set_health_function);
 # hafah, reputation_tracker and hivemind are their 1.28.8-rc3 release images
 # (x-apps-release: develop has no release images of its own). Each is pinned as
 # repo:tag@sha256:<digest> (docker uses the digest; the tag is what the
-# `stack-pins` check of .aidev/run-checks.sh reads), and x-haf-upstream-branch
+# `stack-pins` check of .aidev/run-checks.sh reads). Development builds (HAF, and
+# the votes-mode hivemind below) are pinned through their `aidev image pin` tag,
+# pin-<commit>: the registry cleanup deletes commit tags after 7 days, digest and
+# all, and keeps pin- tags. x-haf-upstream-branch
 # records the HAF branch the HAF commit tag was resolved for. Re-pin them together
 # when .gitlab-ci.yml's UPSTREAM_BRANCH moves (.aidev/README.md). The ollama image is built from .aidev/runtime/ollama.Dockerfile
 # by .aidev/runtime/build.sh --image=ollama.
@@ -33,11 +36,12 @@
 # `haf-votes-mode` is a second HAF of the same image, installed the same way but
 # with x-hivemind-votes-mode-image: a hivemind whose create_bridge_post_object
 # has _votes_mode (hivemind d87d0e714), for the `votes-mode` check. No release has
-# it yet, so it is a develop build, tagged by its 8-char commit; re-pin it to the
-# first release that has it, and drop the variant once x-apps-release does.
+# it yet (1.28.8 and 1.29.0-rc2 predate it), so it is the develop build of hivemind
+# 9c1687d2 (pin-9c1687d2). Re-pin it to the first release that has _votes_mode, and drop the
+# variant once x-apps-release does.
 x-haf-upstream-branch: "develop"
 x-apps-release: "1.28.8-rc3"
-x-hivemind-votes-mode-image: &hivemind-votes-mode-image registry.gitlab.syncad.com/hive/hivemind:7061b7db@sha256:82afda4f887c90c22133ea99b90b68eb3a127292b2090fccf13539f64b33c495
+x-hivemind-votes-mode-image: &hivemind-votes-mode-image registry.gitlab.syncad.com/hive/hivemind:pin-9c1687d2@sha256:23f30668eea6b48b9379fc7304d281564371c7a3dc023fe330d87e2ada3686af
 
 x-haf-client: &haf-client
   depends_on:
@@ -46,7 +50,7 @@ x-haf-client: &haf-client
 
 services:
   haf: &haf
-    image: &haf-image registry.gitlab.syncad.com/hive/haf/testnet:2712c138@sha256:cc0a38ec48cece04ecedda65160d0701c599ebead07f183d1c56e92aa9063f59
+    image: &haf-image registry.gitlab.syncad.com/hive/haf/testnet:pin-a0a94e3d@sha256:2c266f9e93be659aab954ee512c9e115233835586898da648100dfb88847fe05
     command: ["--execute-maintenance-script=/home/hived/source/./scripts/maintenance-scripts/sleep_infinity.sh"]
     volumes:
       - tokenizer-files:/home/hived/tokenizer-files:ro
