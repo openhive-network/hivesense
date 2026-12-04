@@ -44,6 +44,10 @@
 #                     reinstall, its objects kept) under an installed hivesense; then
 #                     install must restore both hivesense roles' hivemind membership.
 #                     Also: with no hivemind role, builtin_roles.sql fails naming it
+#   - sync-apply      tests/integration/sync_apply_test.py: the syncer's batched
+#                     apply against the installed schema, identical to its
+#                     row-by-row apply, also when batches die before their commit
+#                     and resume (embed-pca runs it again in PCA mode)
 #   - embed-search    reinstall configured as CI's sync job (all-minilm:l6-v2, 384
 #                     dims, the stack's `ollama`; token threshold 200), seed
 #                     .aidev/seed_posts.sql, embed the seeded posts with
@@ -253,6 +257,11 @@ install() {
 # query SQL: psql as haf_admin, unaligned tuples only
 query() {
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -Atc "$1"
+}
+
+sync_apply() {
+    wait_for_db || return 1
+    python3 tests/integration/sync_apply_test.py "$ADMIN_URL"
 }
 
 # CI's events_id_test (.gitlab-ci.yml, #54), its messages kept: the syncer's real
@@ -1353,6 +1362,8 @@ embed_pca() {
         echo "ok: posts with non-zero $PCA_DIM-dim reduced vectors: $got"
     fi
     search_checks embed-pca || rc=1
+    echo "== sync-apply in PCA mode"
+    sync_apply || rc=1
     return "$rc"
 }
 
@@ -1379,6 +1390,7 @@ for s in "$@"; do
         reinstall) step reinstall reinstall ;;
         registry) step registry registry ;;
         hivemind-reinstall) step hivemind-reinstall hivemind_role_reinstall ;;
+        sync-apply) step sync-apply sync_apply ;;
         embed-search) step embed-search with_default_restored embed_search ;;
         votes-mode) step votes-mode votes_mode ;;
         embed-slice) step embed-slice with_default_restored embed_slice ;;
