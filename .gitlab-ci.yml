@@ -43,17 +43,26 @@ variables:
 
   UPSTREAM_OVERRIDE_TAG: ef94c4dc7d20cfdc8b127ea384d6bbefc1f65b9d
 
+  # Tag build_images pushes the four hivesense images under and the sync job
+  # tests. The aidev/integration workflow rule overrides it to ci-<sha8>.
+  HIVESENSE_CI_IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+
 # AIDEV branches (ai/*, session/*) and pushes to aidev/integration run no
 # pipeline: AIDEV verifies them through .aidev/project.yaml. A pipeline started
 # from the web UI or the API still runs on aidev/integration (e.g. for its MR).
-# The last two rules are the included Branch-Pipelines template's, which this
-# block replaces.
+# Such a pipeline builds and tests its images as ci-<sha8>: AIDEV publishes
+# <image>:<sha8> for aidev/integration commits on promote, and CI must not
+# overwrite those tags. The last two rules are the included Branch-Pipelines
+# template's, which this block replaces.
 workflow:
   rules:
   - if: $CI_COMMIT_BRANCH =~ /^(ai|session)\//
     when: never
   - if: $CI_COMMIT_BRANCH == "aidev/integration" && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
     when: never
+  - if: $CI_COMMIT_BRANCH == "aidev/integration"
+    variables:
+      HIVESENSE_CI_IMAGE_TAG: ci-$CI_COMMIT_SHORT_SHA
   - if: $CI_COMMIT_TAG
   - if: $CI_COMMIT_BRANCH
 
@@ -192,8 +201,8 @@ build_images:
     export DOCKER_BUILDKIT=1
 
     # Build and push images - script handles tagging
-    # Tags with: short SHA (always) + latest (develop) + version (protected tags)
-    $CI_PROJECT_DIR/scripts/build_images.sh --push
+    # Tags with: HIVESENSE_CI_IMAGE_TAG (always) + latest (develop) + version (protected tags)
+    $CI_PROJECT_DIR/scripts/build_images.sh --push --tag="$HIVESENSE_CI_IMAGE_TAG"
   tags:
   - public-runner-docker
 
@@ -221,7 +230,9 @@ sync:
     SHM_DIR: ${POOL_DIR}/haf-datadir/shared_memory
     HAF_DATA_DIRECTORY: ${DATADIR}
     HAF_SHM_DIRECTORY: ${SHM_DIR}
-    BACKEND_VERSION: "$CI_COMMIT_SHORT_SHA"
+    BACKEND_VERSION: "$HIVESENSE_CI_IMAGE_TAG"
+    # Image tag compose_variables.sh starts the hivesense containers from
+    TAG: "$HIVESENSE_CI_IMAGE_TAG"
     # Map HAF_UPSTREAM_* from find_haf_image to HAF_* for scripts
     HAF_COMMIT: "${HAF_UPSTREAM_COMMIT}"
     POSTGRES_ACCESS: postgresql://haf_admin@docker:5432/haf_block_log
@@ -374,7 +385,7 @@ sync:
     # hive.unreachable_event_id(). Connecting through pgbouncer as haf_admin
     # (already trusted in PG_ACCESS) avoids per-container pg_hba matching.
     COMPOSE_DIR="${CI_PROJECT_DIR}/docker/ci"
-    SYNCER_IMG="registry.gitlab.syncad.com/hive/hivesense/syncer:${CI_COMMIT_SHORT_SHA}"
+    SYNCER_IMG="registry.gitlab.syncad.com/hive/hivesense/syncer:${HIVESENSE_CI_IMAGE_TAG}"
     NET=$(docker inspect -f '{{range $k,$_ := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' \
       "$(docker compose -f "${COMPOSE_DIR}/compose.yml" ps -q haf)" | head -1)
     psql_t() { docker compose -f "${COMPOSE_DIR}/compose.yml" exec -T haf psql -U haf_admin -A -t -d haf_block_log -c "$1" | tr -d '[:space:]'; }
@@ -407,7 +418,7 @@ sync:
     # image (no database needed). The tree is mounted whole so the tests'
     # ../../scripts and ../../db paths resolve; the image's WORKDIR stays the
     # cwd, where the tests' os.getcwd() fallback finds sync_embeddings.py.
-    SYNCER_IMG="registry.gitlab.syncad.com/hive/hivesense/syncer:${CI_COMMIT_SHORT_SHA}"
+    SYNCER_IMG="registry.gitlab.syncad.com/hive/hivesense/syncer:${HIVESENSE_CI_IMAGE_TAG}"
     docker run --rm -v "${CI_PROJECT_DIR}:/src:ro" "$SYNCER_IMG" \
       python -m unittest discover -s /src/tests/unit -p 'test_*.py' -v
     echo -e "\e[0Ksection_end:$(date +%s):python_unit_tests\r\e[0K"
