@@ -5,12 +5,13 @@ import logging
 import requests
 import json
 import asyncio
+import threading
 from requests.exceptions import ChunkedEncodingError, ContentDecodingError, RequestException
 import psycopg
 from psycopg.rows import dict_row
 from datetime import datetime, timezone
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 API_URL = os.environ.get("HIVESENSE_API")   # e.g. https://upstream/
 DB_DSN  = os.environ.get("POSTGRES_URI")         # postgres://…  (same schema names)
@@ -347,41 +348,46 @@ def store_upstream_skip_count(conn, count) -> None:
 # hivemind deletes a post by setting its row's counter_deleted > 0 and keeps
 # the row; posting the same author/permlink again INSERTs a new row with
 # counter_deleted = 0 (ids are never reused), so several local rows can match
-# an op. resolve_post_id finds whether any does (the live row first);
-# _resolve_op_rows decides which one the op is about.
-POST_LOOKUP_SQL = """
-SELECT hp.id
-  FROM hivemind_app.hive_posts       hp
-  JOIN hivemind_app.hive_accounts    ha  ON ha.id  = hp.author_id
-  JOIN hivemind_app.hive_permlink_data pd ON pd.id = hp.permlink_id
- WHERE ha.name = %s
-   AND pd.permlink = %s
- ORDER BY hp.counter_deleted
- LIMIT 1;
-"""
-
+# an op. One lookup returns every row of every author/permlink in a batch (the
+# live row first); _op_rows decides which one an op is about.
 POST_ROWS_SQL = """
-SELECT hp.id, hp.counter_deleted, hp.block_num_created
-  FROM hivemind_app.hive_posts       hp
-  JOIN hivemind_app.hive_accounts    ha  ON ha.id  = hp.author_id
-  JOIN hivemind_app.hive_permlink_data pd ON pd.id = hp.permlink_id
- WHERE ha.name = %s
-   AND pd.permlink = %s
- ORDER BY hp.counter_deleted;
+SELECT k.author, k.permlink, hp.id, hp.counter_deleted, hp.block_num_created
+  FROM unnest(%s::text[], %s::text[]) AS k(author, permlink)
+  JOIN hivemind_app.hive_accounts    ha  ON ha.name     = k.author
+  JOIN hivemind_app.hive_permlink_data pd ON pd.permlink = k.permlink
+  JOIN hivemind_app.hive_posts       hp  ON hp.author_id = ha.id AND hp.permlink_id = pd.id
+ ORDER BY hp.counter_deleted, hp.id;
 """
 
-
-def resolve_post_id(cur: Any, author: str, permlink: str) -> int | None:
-    cur.execute(POST_LOOKUP_SQL, (author, permlink))
-    row = cur.fetchone()
-    post_id: int | None = row[0] if row else None
-    return post_id
+PostKey = tuple[str, str]
+# (id, counter_deleted, block_num_created), ordered by counter_deleted
+PostRow = tuple[int, int, int]
 
 
-def _resolve_op_rows(cur: Any, op: Mapping[str, Any], post_id: int) -> tuple[int, list[int]]:
-    """Return (row, delete_targets) for an op resolved to post_id: the local
-    row the op is about, and the local post ids whose vectors a delete op
-    removes.
+class ResolvedOp(NamedTuple):
+    """An op with the local row it is about (post_id) and the local post ids
+    whose vectors it removes when it is a delete (targets)."""
+    op: dict[str, Any]
+    post_id: int
+    targets: list[int]
+
+
+def _lookup_posts(cur: Any, keys: list[PostKey]) -> dict[PostKey, list[PostRow]]:
+    """Every hive_posts row of each (author, permlink) in keys; a key with no
+    row is absent from the result."""
+    found: dict[PostKey, list[PostRow]] = {}
+    if not keys:
+        return found
+    cur.execute(POST_ROWS_SQL, ([k[0] for k in keys], [k[1] for k in keys]))
+    for author, permlink, post_id, counter_deleted, block_num_created in cur.fetchall():
+        found.setdefault((author, permlink), []).append((post_id, counter_deleted, block_num_created))
+    return found
+
+
+def _op_rows(op: Mapping[str, Any], rows: list[PostRow]) -> tuple[int, list[int]]:
+    """Return (row, delete_targets) for an op whose author/permlink has the
+    local rows `rows` (at least one): the local row the op is about, and the
+    local post ids whose vectors a delete op removes.
 
     The op does not say which row of its author/permlink it is about. It is
     about the live row (counter_deleted = 0) unless it cannot be: the op's
@@ -406,39 +412,67 @@ def _resolve_op_rows(cur: Any, op: Mapping[str, Any], post_id: int) -> tuple[int
     after the re-post's insert (a purge tombstone) also removes the re-post's
     vectors here until the re-post's next edit.
     """
-    cur.execute(POST_ROWS_SQL, (op["author"], op["permlink"]))
-    rows = cur.fetchall()
     dead = [row[0] for row in rows if row[1] > 0]
     live = next((row for row in rows if row[1] == 0), None)
     block = op.get("last_vectors_block")
     if live is not None and (not dead or block is None or block >= live[2]):
         return live[0], sorted({live[0], *dead})
-    return (dead[-1] if dead else post_id), dead
+    return (dead[-1] if dead else rows[0][0]), dead
+
+
+def _key(op: Mapping[str, Any]) -> PostKey:
+    return op["author"], op["permlink"]
 
 
 def resolve_batch_posts(
     conn: Any, ops: list[dict[str, Any]], max_block: int | None
-) -> tuple[list[tuple[dict[str, Any], int]], int, int]:
-    """Resolve each op's post_id in the local hivemind.
+) -> tuple[list[ResolvedOp], int, int]:
+    """Resolve the local rows of a batch's ops in the local hivemind.
 
     max_block is the highest last_vectors_block among the batch's non-delete ops
     (hivemind's head has already been waited past it). Returns
-    (resolved, absent, ignored_deletes): resolved is a list of (op, post_id);
-    absent counts insert ops dropped under MISSING_POST_ACTION=skip;
-    ignored_deletes counts delete ops whose post does not resolve. Exits the
-    process under MISSING_POST_ACTION=exit when an insert's post stays missing.
+    (resolved, absent, ignored_deletes): resolved lists a ResolvedOp per applied
+    op, in the batch's order; absent counts insert ops dropped under
+    MISSING_POST_ACTION=skip; ignored_deletes counts delete ops whose post does
+    not resolve. Posts an insert needs and the first lookup misses are
+    re-queried, 1 s apart, up to MISSING_POST_RETRIES times. Exits the process
+    under MISSING_POST_ACTION=exit when an insert's post stays missing.
     """
-    resolved: list[tuple[dict[str, Any], int]] = []
+    with conn.cursor() as cur:
+        found = _lookup_posts(cur, list(dict.fromkeys(_key(op) for op in ops)))
+        initially_found = set(found)
+        # Delete ops are not covered by the hivemind head wait, so a post
+        # missing for a delete is usually just hivemind lag: not retried.
+        missing = list(dict.fromkeys(
+            _key(op) for op in ops if op.get("op") != "delete" and _key(op) not in found))
+        attempts = 0
+        while missing and attempts < MISSING_POST_RETRIES:
+            attempts += 1
+            logging.warning(
+                "%s post(s) not found after block %s; retry %s/%s: %s",
+                len(missing), max_block, attempts, MISSING_POST_RETRIES,
+                ", ".join("%s/%s" % k for k in missing[:10]) + (" ..." if len(missing) > 10 else "")
+            )
+            # rollback to close the transaction and release the lock on hive_posts
+            conn.rollback()
+            time.sleep(1)
+            found.update(_lookup_posts(cur, missing))
+            missing = [k for k in missing if k not in found]
+
+    resolved: list[ResolvedOp] = []
     absent = 0
     ignored_deletes = 0
-    with conn.cursor() as cur:
-        for op in ops:
-            post_id = resolve_post_id(cur, op["author"], op["permlink"])
-            if post_id is None and op.get("op") == "delete":
+    waited_for: set[PostKey] = set()
+    for op in ops:
+        key = _key(op)
+        rows = found.get(key)
+        if op.get("op") == "delete":
+            # A post the first lookup missed counts for a delete only once an
+            # earlier insert of the batch waited for it, as when each op was
+            # looked up in turn.
+            if rows is None or (key not in initially_found and key not in waited_for):
                 # Local vectors only exist for posts that resolved on insert, so
-                # there is nothing to delete. Delete ops are not covered by the
-                # hivemind head wait, so a missing post here is usually just
-                # hivemind lag and must not be treated as an inconsistency.
+                # there is nothing to delete.
                 ignored_deletes += 1
                 logging.warning(
                     "Ignoring delete for %s/%s: post not in the local hivemind, "
@@ -446,61 +480,52 @@ def resolve_batch_posts(
                     op["author"], op["permlink"]
                 )
                 continue
-            attempts = 0
-            while post_id is None and attempts < MISSING_POST_RETRIES:
-                attempts += 1
-                logging.warning(
-                    "Post %s/%s not found after block %s; retry %s/%s",
-                    op["author"], op["permlink"], max_block,
-                    attempts, MISSING_POST_RETRIES
+        elif rows is None:
+            # We already waited for hivemind's head to reach max_block, so a
+            # still-missing post is PERMANENTLY absent from hivemind -- e.g. a block
+            # hivemind silently skipped after a mid-block crash (context pointer
+            # advanced, work uncommitted; see hive/hivemind#336). The old unbounded
+            # `while post_id is None` could then never terminate and stalled the
+            # syncer for 17h on a single missing post.
+            logging.error(
+                "Post %s/%s has embeddings upstream but does not exist in the local "
+                "hivemind database, even though hivemind has synced past its block "
+                "(hivemind head > %s, re-checked %s times). This usually means the "
+                "local hivemind database is inconsistent (e.g. hivemind skipped a "
+                "block after a mid-block crash, see hive/hivemind#336); the reliable "
+                "repair is to restore hivemind from a known-good snapshot and resync.",
+                op["author"], op["permlink"], max_block, MISSING_POST_RETRIES
+            )
+            if MISSING_POST_ACTION == "exit":
+                logging.critical(
+                    "MISSING_POST_ACTION=exit: stopping the syncer without applying "
+                    "this batch so the hivemind problem cannot go unnoticed. Repair "
+                    "hivemind, or set MISSING_POST_ACTION=skip to sync past posts "
+                    "hivemind is missing (they will never have embeddings)."
                 )
-                # rollback to close the transaction and release the lock on hive_posts
-                conn.rollback()
-                time.sleep(1)
-                post_id = resolve_post_id(cur, op["author"], op["permlink"])
-            if post_id is None:
-                # We already waited for hivemind's head to reach max_block, so a
-                # still-missing post is PERMANENTLY absent from hivemind -- e.g. a block
-                # hivemind silently skipped after a mid-block crash (context pointer
-                # advanced, work uncommitted; see hive/hivemind#336). The old unbounded
-                # `while post_id is None` could then never terminate and stalled the
-                # syncer for 17h on a single missing post.
-                logging.error(
-                    "Post %s/%s has embeddings upstream but does not exist in the local "
-                    "hivemind database, even though hivemind has synced past its block "
-                    "(hivemind head > %s, re-checked %s times). This usually means the "
-                    "local hivemind database is inconsistent (e.g. hivemind skipped a "
-                    "block after a mid-block crash, see hive/hivemind#336); the reliable "
-                    "repair is to restore hivemind from a known-good snapshot and resync.",
-                    op["author"], op["permlink"], max_block, MISSING_POST_RETRIES
-                )
-                if MISSING_POST_ACTION == "exit":
-                    logging.critical(
-                        "MISSING_POST_ACTION=exit: stopping the syncer without applying "
-                        "this batch so the hivemind problem cannot go unnoticed. Repair "
-                        "hivemind, or set MISSING_POST_ACTION=skip to sync past posts "
-                        "hivemind is missing (they will never have embeddings)."
-                    )
-                    sys.exit(1)
-                absent += 1
-                logging.error(
-                    "MISSING_POST_ACTION=skip: dropping the op for %s/%s and continuing; "
-                    "this post will never have embeddings on this node. Set "
-                    "MISSING_POST_ACTION=exit to stop the syncer instead.",
-                    op["author"], op["permlink"]
-                )
-                continue
-            resolved.append((op, post_id))
+                sys.exit(1)
+            absent += 1
+            logging.error(
+                "MISSING_POST_ACTION=skip: dropping the op for %s/%s and continuing; "
+                "this post will never have embeddings on this node. Set "
+                "MISSING_POST_ACTION=exit to stop the syncer instead.",
+                op["author"], op["permlink"]
+            )
+            continue
+        else:
+            waited_for.add(key)
+        post_id, targets = _op_rows(op, rows)
+        resolved.append(ResolvedOp(op, post_id, targets))
     if absent:
         logging.error(
             "Skipped %s op(s) whose posts are permanently absent from hivemind", absent
         )
     return resolved, absent, ignored_deletes
 
-def next_context_block(resolved, current_block):
+def next_context_block(resolved: list[ResolvedOp], current_block: int | None) -> int | None:
     """Return the hivesense_app context block after applying a batch.
 
-    resolved is the batch's list of (op, post_id); current_block is the block
+    resolved is the batch's list of ResolvedOp; current_block is the block
     the context was last set to by this process, or None. The result is the
     highest last_vectors_block among the non-delete ops, but never lower than
     current_block; it is current_block when the batch has no non-delete ops.
@@ -508,7 +533,7 @@ def next_context_block(resolved, current_block):
     # A delete's last_vectors_block is its post's latest-edit block (see the
     # hivemind wait in main()), possibly near head, so it says nothing about
     # how far the stream has progressed.
-    blocks = [op["last_vectors_block"] for op, _ in resolved if op.get("op") != "delete"]
+    blocks = [r.op["last_vectors_block"] for r in resolved if r.op.get("op") != "delete"]
     if current_block is not None:
         blocks.append(current_block)
     return max(blocks, default=None)
@@ -556,92 +581,143 @@ def hivemind_head_block(cur: Any) -> int:
     return head
 
 
-def upsert_vectors(cur, post_id, sync_seq, embeddings) -> None:
-    # Ensure all embedding values are floats (psycopg3 requires type consistency)
-    rows = [
-        (sync_seq, post_id, idx, [float(x) for x in emb])
-        for idx, emb in enumerate(embeddings)
-    ]
-    # Use executemany for batch insert
-    cur.executemany(
-        """
-        INSERT INTO hivesense_app.posts_vectors
-          (sync_seq, post_id, chunk_number, embedding)
-        VALUES (%s, %s, %s, %s)
-        """,
-        rows
+class _BatchPlan(NamedTuple):
+    # post_id -> (number_of_tokens, last_vectors_block) of its last op
+    post_data: dict[int, tuple[int, int]]
+    # (post_id, sync_seq) of every delete op
+    tombstones: list[tuple[int, int]]
+    # post ids whose vectors the batch replaces or removes
+    cleared: list[int]
+    # post_id -> the op whose embeddings the post ends the batch with
+    vectors: dict[int, dict[str, Any]]
+
+
+def _plan_batch(resolved: list[ResolvedOp]) -> _BatchPlan:
+    """The end state of applying resolved one op at a time in sync_seq order,
+    reduced to one row per post (a set statement may not touch a row twice)."""
+    post_data: dict[int, tuple[int, int]] = {}
+    tombstones: list[tuple[int, int]] = []
+    final: dict[int, dict[str, Any] | None] = {}
+    for r in sorted(resolved, key=lambda r: r.op["sync_seq"]):
+        op = r.op
+        post_data[r.post_id] = (op.get("number_of_tokens", 0), op.get("last_vectors_block", 0))
+        if op["op"] == "delete":
+            for target in r.targets:
+                final[target] = None
+            tombstones.append((r.post_id, op["sync_seq"]))
+        else:
+            final[r.post_id] = op
+    vectors = {post_id: op for post_id, op in final.items() if op is not None}
+    return _BatchPlan(post_data, tombstones, sorted(final), vectors)
+
+
+def _vectors_copy_text(vectors: Mapping[int, Mapping[str, Any]]) -> str:
+    """posts_vectors rows (sync_seq, post_id, chunk_number, embedding) in COPY
+    text format. JSON's float list is pgvector's text form, so json.dumps
+    serialises an embedding without a Python loop over its elements."""
+    dumps = json.JSONEncoder(separators=(",", ":")).encode
+    return "".join(
+        f"{op['sync_seq']}\t{post_id}\t{chunk}\t{dumps(embedding)}\n"
+        for post_id, op in vectors.items()
+        for chunk, embedding in enumerate(op["embeddings"])
     )
 
-def apply_op(cur, op, post_id) -> None:
-    """
-    Apply a single operation; assumes post_id already resolved.
-    """
-    post_id, targets = _resolve_op_rows(cur, op, post_id)
-    # ① always ensure metadata row exists before touching any FKs
+
+def apply_batch(cur: Any, resolved: list[ResolvedOp], batch_max_seq: int, absent: int) -> None:
+    """Apply a batch's resolved ops with one statement per table, leaving the
+    state applying them one at a time in sync_seq order would: post_data holds
+    each post's last op, every delete op writes its deleted_embeddings row, and
+    a post's vectors are those of its last insert unless a later delete targets
+    it. Then publish the batch: advance sync_seq and max_visible_sync_seq to
+    batch_max_seq, the highest sync_seq of the fetched batch, and add absent
+    (its ops dropped under MISSING_POST_ACTION=skip) to skipped_op_count.
+    Runs in the caller's transaction, which must commit it whole."""
+    _apply_ops(cur, resolved)
+    # advance local sequence & visibility to the batch max (covers skipped ops)
     cur.execute(
-        """
-        INSERT INTO hivesense_app.post_data
-          (post_id, number_of_tokens, last_vectors_block)
-        VALUES (%s, %s, %s)
-        ON CONFLICT (post_id) DO UPDATE
-          SET number_of_tokens   = EXCLUDED.number_of_tokens,
-              last_vectors_block = EXCLUDED.last_vectors_block
-        """,
-        (post_id,
-         op.get("number_of_tokens", 0),
-         op.get("last_vectors_block", 0))
+        "SELECT setval('hivesense_app.sync_seq', %s, true)",
+        (batch_max_seq,)
     )
+    cur.execute(
+        "UPDATE hivesense_app.hivesense_app_status SET max_visible_sync_seq = %s WHERE id = 1",
+        (batch_max_seq,)
+    )
+    if absent:
+        # Bump our advertised skip count in the same transaction that
+        # publishes the batch: any page a downstream fetches past this
+        # gap already carries the raised count (X-Skipped-Op-Count /
+        # /sync-settings), so an exit-mode downstream halts before
+        # applying anything from beyond the gap.
+        cur.execute(
+            "UPDATE hivesense_app.hivesense_app_status "
+            "SET skipped_op_count = skipped_op_count + %s WHERE id = 1",
+            (absent,)
+        )
+
+
+def _apply_ops(cur: Any, resolved: list[ResolvedOp]) -> None:
+    plan = _plan_batch(resolved)
     cur.execute("""
         SELECT hivesense_app.use_reduced_embeddings()
                AND hivesense_app.reduction_mode() <> 'slice'
     """)
     use_reduced_embeddings = cur.fetchone()[0]
-    if op["op"] == "delete":
+    if plan.post_data:
+        # ① metadata rows first: posts_vectors and deleted_embeddings reference them
         cur.execute(
-            "DELETE FROM hivesense_app.posts_vectors WHERE post_id = ANY(%s)",
-            (targets,)
+            """
+            INSERT INTO hivesense_app.post_data
+              (post_id, number_of_tokens, last_vectors_block)
+            SELECT * FROM unnest(%s::int[], %s::int[], %s::int[])
+            ON CONFLICT (post_id) DO UPDATE
+              SET number_of_tokens   = EXCLUDED.number_of_tokens,
+                  last_vectors_block = EXCLUDED.last_vectors_block
+            """,
+            (list(plan.post_data),
+             [v[0] for v in plan.post_data.values()],
+             [v[1] for v in plan.post_data.values()])
         )
+    if plan.cleared:
         if use_reduced_embeddings:
             cur.execute(
-                "DELETE FROM hivesense_app.posts_vectors_reduced WHERE post_id = ANY(%s)",
-                (targets,)
+                "DELETE FROM hivesense_app.posts_vectors_reduced WHERE post_id = ANY(%s::int[])",
+                (plan.cleared,)
             )
+        cur.execute(
+            "DELETE FROM hivesense_app.posts_vectors WHERE post_id = ANY(%s::int[])",
+            (plan.cleared,)
+        )
+    if plan.tombstones:
         cur.execute(
             """
             INSERT INTO hivesense_app.deleted_embeddings(post_id, sync_seq)
-            VALUES (%s, %s)
+            SELECT * FROM unnest(%s::int[], %s::int[])
             ON CONFLICT (sync_seq, post_id) DO NOTHING
             """,
-            (post_id, op["sync_seq"])
+            ([t[0] for t in plan.tombstones], [t[1] for t in plan.tombstones])
         )
-    else:
-        cur.execute(
-            "DELETE FROM hivesense_app.posts_vectors WHERE post_id = %s",
-            (post_id,)
-        )
-        if use_reduced_embeddings:
-            cur.execute(
-                "DELETE FROM hivesense_app.posts_vectors_reduced WHERE post_id = %s",
-                (post_id,)
-            )
-        upsert_vectors(cur, post_id, op["sync_seq"], op["embeddings"])
-        # insert reduced vectors
-        if use_reduced_embeddings:
-            cur.execute("""
-                INSERT INTO hivesense_app.posts_vectors_reduced
-                    (post_id, chunk_number, reduced_embedding)
-                SELECT
-                    post_id,
-                    chunk_number,
-                    CASE
-                        WHEN hivesense_app.store_halfvec_embeddings()
-                             THEN hivesense_app.reduce_embedding(embedding::public.vector)::public.halfvec
-                        ELSE hivesense_app.reduce_embedding(embedding::public.vector)
-                    END
-                FROM hivesense_app.posts_vectors
-                WHERE post_id = %s
-                ORDER BY chunk_number
-            """, (post_id,))
+    if not plan.vectors:
+        return
+    with cur.copy(
+        "COPY hivesense_app.posts_vectors (sync_seq, post_id, chunk_number, embedding) FROM STDIN"
+    ) as copy:
+        copy.write(_vectors_copy_text(plan.vectors))
+    if use_reduced_embeddings:
+        cur.execute("""
+            INSERT INTO hivesense_app.posts_vectors_reduced
+                (post_id, chunk_number, reduced_embedding)
+            SELECT
+                post_id,
+                chunk_number,
+                CASE
+                    WHEN hivesense_app.store_halfvec_embeddings()
+                         THEN hivesense_app.reduce_embedding(embedding::public.vector)::public.halfvec
+                    ELSE hivesense_app.reduce_embedding(embedding::public.vector)
+                END
+            FROM hivesense_app.posts_vectors
+            WHERE post_id = ANY(%s::int[])
+            ORDER BY post_id, chunk_number
+        """, (list(plan.vectors),))
 
 
 async def create_indexes_with_live_notices(dsn) -> None:
@@ -736,6 +812,28 @@ def fetch_ops(after_seq: int, sync_uuid: str, page_size: int) -> tuple[requests.
         backoff = min(backoff * 2, MAX_BACKOFF)
 
 
+class _Prefetch:
+    """fetch_ops(after_seq, ...) running on a daemon thread (one that never
+    holds up the process's exit while the upstream is unreachable)."""
+
+    def __init__(self, after_seq: int, sync_uuid: str, page_size: int) -> None:
+        self.after_seq = after_seq
+        self.page_size = page_size
+        self._result: tuple[requests.Response, list[dict[str, Any]], int] | None = None
+        self._thread = threading.Thread(
+            target=self._run, args=(after_seq, sync_uuid, page_size), daemon=True)
+        self._thread.start()
+
+    def _run(self, after_seq: int, sync_uuid: str, page_size: int) -> None:
+        self._result = fetch_ops(after_seq, sync_uuid, page_size)
+
+    def result(self) -> tuple[requests.Response, list[dict[str, Any]], int]:
+        self._thread.join()
+        if self._result is None:
+            raise RuntimeError(f"prefetch of the page after seq {self.after_seq} failed; see the log")
+        return self._result
+
+
 def main() -> None:
     # keep a copy of the log in the datadir when asked to (haf_api_node sets
     # LOG_FILE to a file under logs/apps, which survives docker compose down)
@@ -771,6 +869,7 @@ def main() -> None:
     last_seen_current_block_num = None
     last_seen_upstream_skips = None
     page_size = BATCH
+    prefetch: _Prefetch | None = None
     while True:
         conn = ensure_connection_alive(conn)
         ensure_context_detached(conn)
@@ -781,7 +880,15 @@ def main() -> None:
         # we may sleep just below, so rollback to avoid holding any locks
         conn.rollback()
 
-        response, ops, page_size = fetch_ops(after_seq, sync_uuid, page_size)
+        if prefetch is not None and prefetch.after_seq == after_seq:
+            requested = prefetch.page_size
+            response, ops, page_size = prefetch.result()
+        else:
+            # a prefetch past a batch that did not commit is dropped: only the
+            # committed sync_seq decides what comes next
+            requested = page_size
+            response, ops, page_size = fetch_ops(after_seq, sync_uuid, page_size)
+        prefetch = None
 
         # Make sure the DB handle is still alive after the (potentially long) HTTP loop above
         conn = ensure_connection_alive(conn)
@@ -819,6 +926,12 @@ def main() -> None:
                 last_seen_current_block_num = context_block
             time.sleep(3)
             continue
+
+        if len(ops) >= requested:
+            # a full page: fetch the next one while this one applies. Its
+            # after_seq is this page's last seq, not yet committed; the next
+            # iteration uses it only if get_last_seq() then agrees.
+            prefetch = _Prefetch(max(op["sync_seq"] for op in ops), sync_uuid, page_size)
 
         # wait until hivemind has caught up to the highest block in this batch.
         # Delete ops are excluded: deleted_embeddings is never pruned, so a post
@@ -862,43 +975,12 @@ def main() -> None:
         batch_max_seq = max(op["sync_seq"] for op in ops)
 
         batch_start = time.monotonic()
-        inserts = 0
-        deletes = 0
+        deletes = sum(1 for r in resolved if r.op["op"] == "delete")
+        inserts = len(resolved) - deletes
         skipped = absent
-        # apply each resolved operation in one batch transaction
+        # apply the resolved operations in one batch transaction
         with conn.cursor() as cur:
-            for op, post_id in resolved:
-                logging.debug(
-                    "Applying %s %s/%s (seq %s, block %s)",
-                    op["op"], op["author"], op["permlink"],
-                    op["sync_seq"], op.get("last_vectors_block")
-                )
-                apply_op(cur, op, post_id)
-                if op["op"] == "delete":
-                    deletes += 1
-                else:
-                    inserts += 1
-
-            # advance local sequence & visibility to the batch max (covers skipped ops)
-            cur.execute(
-                "SELECT setval('hivesense_app.sync_seq', %s, true)",
-                (batch_max_seq,)
-            )
-            cur.execute(
-                "UPDATE hivesense_app.hivesense_app_status SET max_visible_sync_seq = %s WHERE id = 1",
-                (batch_max_seq,)
-            )
-            if absent:
-                # Bump our advertised skip count in the same transaction that
-                # publishes the batch: any page a downstream fetches past this
-                # gap already carries the raised count (X-Skipped-Op-Count /
-                # /sync-settings), so an exit-mode downstream halts before
-                # applying anything from beyond the gap.
-                cur.execute(
-                    "UPDATE hivesense_app.hivesense_app_status "
-                    "SET skipped_op_count = skipped_op_count + %s WHERE id = 1",
-                    (absent,)
-                )
+            apply_batch(cur, resolved, batch_max_seq, absent)
             context_block = next_context_block(resolved, last_seen_current_block_num)
             if context_block is not None and context_block != last_seen_current_block_num:
                 cur.execute("SELECT hive.app_set_current_block_num('hivesense_app', %s)", (context_block,))
