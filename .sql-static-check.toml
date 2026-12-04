@@ -1,0 +1,16 @@
+# sql-static-check configuration for hivesense.
+#
+# SQL-X01 (unknown table) is a blocking gate at zero: every table a query names
+# must be declared somewhere in this tree. The relations below are ones the
+# scanner cannot learn about from the tree's DDL: they belong to another
+# application's schema, or their DDL lives inside the install function body
+# (db/database_schema.sql) and is assembled at install time with
+# EXECUTE format(), because their column types depend on install options.
+
+[external_tables]
+hive_posts = "hivemind_app.hive_posts: owned and migrated by hivemind, which hivesense installs on top of; hivesense reads it to resolve posts and declares none of hivemind's DDL."
+hive_accounts = "hivemind_app.hive_accounts: owned and migrated by hivemind; hivesense reads it to resolve a post's author."
+hive_permlink_data = "hivemind_app.hive_permlink_data: owned and migrated by hivemind; hivesense reads it to resolve a post's permlink."
+post_data = "hivesense_app.post_data: created by the hivesense_app install function in db/database_schema.sql (a plpgsql body the scanner does not model)."
+posts_vectors = "hivesense_app.posts_vectors: created at install time by EXECUTE format() in db/database_schema.sql, because its embedding column type (vector(N) or halfvec(N)) depends on --vector_size and --use-halfvec-index."
+posts_vectors_reduced = "hivesense_app.posts_vectors_reduced: created at install time by EXECUTE format() in db/database_schema.sql, only when reduced (PCA) embeddings are configured; its column type depends on --reduced-dim."
