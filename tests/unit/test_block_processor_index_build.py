@@ -4,12 +4,14 @@
 process_blocks runs inside haf_app_driver.py's transaction, where
 ensure_indexes_are_created can neither wait for hivemind nor commit between its
 steps: it must run on a connection of its own, in autocommit mode, without
-holding up the range. psycopg2.connect and the driver's connection are stubbed.
-No database needed.
+holding up the range, while another connection watches an early build with
+stop_early_index_build. psycopg2.connect and the driver's connection are
+stubbed. No database needed.
 """
 import os
 import sys
 import threading
+import time
 from concurrent.futures import Future
 import unittest
 from types import SimpleNamespace
@@ -22,22 +24,29 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "scripts"
 import hivesense_block_processor as bp
 
 CALL = "CALL hivesense_app.ensure_indexes_are_created()"
+STOP = "SELECT hivesense_app.stop_early_index_build()"
+CANCELLED = "cancelled the early HNSW build (pid 7): hivemind is in stage MASSIVE_WITH_INDEXES, not MASSIVE_WITHOUT_INDEXES"
 
 
 class DriverCursor:
     """The driver connection's cursor: answers process_blocks' queries for a
-    range in the live stage with no posts."""
+    range with no posts, in the live stage unless the connection is caught
+    up no further than `early_due` allows."""
 
-    def __init__(self: Self, statements: list[str]) -> None:
+    def __init__(self: Self, statements: list[str], caught_up: bool, early_due: bool) -> None:
         self.statements = statements
+        self.caught_up = caught_up
+        self.early_due = early_due
         self.result: Any = None
 
     def execute(self: Self, sql: str, params: Any = None) -> None:
         self.statements.append(sql)
         if "get_current_stage_name" in sql:
-            self.result = ("live",)
+            self.result = ("live" if self.caught_up else "MASSIVE_PROCESSING",)
         elif "massive_sync_finished" in sql:
-            self.result = (True,)
+            self.result = (self.caught_up,)
+        elif "early_index_build_due" in sql:
+            self.result = (self.early_due,)
         elif "posts_in_range" in sql:
             self.result = ([],)
 
@@ -46,20 +55,23 @@ class DriverCursor:
 
 
 class DriverConnection:
-    def __init__(self: Self, password: str | None) -> None:
+    def __init__(self: Self, password: str | None, caught_up: bool = True, early_due: bool = False) -> None:
         self.statements: list[str] = []
+        self.caught_up = caught_up
+        self.early_due = early_due
         self.info = SimpleNamespace(dsn_parameters={"host": "haf", "user": "hivesense_owner", "dbname": "haf_block_log"},
                                     password=password)
 
     def cursor(self: Self) -> DriverCursor:
-        return DriverCursor(self.statements)
+        return DriverCursor(self.statements, self.caught_up, self.early_due)
 
 
 class BuildConnection:
-    """The build's own connection: records the autocommit mode each statement ran
-    in and sends a server notice; `release` holds the CALL until set."""
+    """A connection of the build or of its watcher: records the autocommit mode
+    each statement ran in. The CALL sends a server notice, and `release` holds
+    it until set; each STOP answers the next of `stops`, then None."""
 
-    def __init__(self: Self, dsn: str, error: Exception | None, release: threading.Event) -> None:
+    def __init__(self: Self, dsn: str, error: Exception | None, release: threading.Event, stops: list[str]) -> None:
         self.dsn = dsn
         self.autocommit = False
         self.notices: Any = []
@@ -67,6 +79,8 @@ class BuildConnection:
         self.closed = False
         self.error = error
         self.release = release
+        self.stops = stops
+        self.result: Any = None
 
     def cursor(self: Self) -> "BuildConnection":
         return self
@@ -79,10 +93,16 @@ class BuildConnection:
 
     def execute(self: Self, sql: str) -> None:
         self.calls.append((sql, self.autocommit))
+        if sql == STOP:
+            self.result = (self.stops.pop(0) if self.stops else None,)
+            return
         self.notices.append("NOTICE:  Waiting to build the HNSW index (for 00:00:00): hivemind is busy\n")
         self.release.wait(5)
         if self.error is not None:
             raise self.error
+
+    def fetchone(self: Self) -> Any:
+        return self.result
 
     def close(self: Self) -> None:
         self.closed = True
@@ -102,13 +122,18 @@ class IndexBuild(unittest.TestCase):
         self.builds: list[BuildConnection] = []
         self.release = threading.Event()
         self.error: Exception | None = None
+        self.stops: list[str] = []
 
         def connect(dsn: str) -> BuildConnection:
-            conn = BuildConnection(dsn, self.error, self.release)
+            conn = BuildConnection(dsn, self.error, self.release, self.stops)
             self.builds.append(conn)
             return conn
 
         self.enterContext(mock.patch.object(psycopg2, "connect", connect))
+
+    def build_connections(self: Self) -> list[BuildConnection]:
+        """The connections that ran the CALL."""
+        return [c for c in self.builds if any(sql == CALL for sql, _ in c.calls)]
 
     def test_builds_once_on_its_own_autocommit_connection_without_holding_the_range(self: Self) -> None:
         driver = DriverConnection("secret")
@@ -119,10 +144,10 @@ class IndexBuild(unittest.TestCase):
             build_future().result(5)
             bp.process_blocks(driver, 11, 20)
         self.assertNotIn(CALL, driver.statements)
-        self.assertEqual(len(self.builds), 1)
-        build = self.builds[0]
+        self.assertEqual(len(self.build_connections()), 1)
+        build = self.build_connections()[0]
         self.assertEqual(build.calls, [(CALL, True)])
-        self.assertTrue(build.closed)
+        self.assertTrue(all(c.closed for c in self.builds))
         self.assertEqual(psycopg2.extensions.parse_dsn(build.dsn),
                          {"host": "haf", "user": "hivesense_owner", "dbname": "haf_block_log", "password": "secret"})
         self.assertIn("INFO:hivesense:NOTICE:  Waiting to build the HNSW index (for 00:00:00): hivemind is busy",
@@ -133,7 +158,7 @@ class IndexBuild(unittest.TestCase):
         self.release.set()
         bp.process_blocks(DriverConnection(None), 1, 10)
         build_future().result(5)
-        self.assertNotIn("password", psycopg2.extensions.parse_dsn(self.builds[0].dsn))
+        self.assertNotIn("password", psycopg2.extensions.parse_dsn(self.build_connections()[0].dsn))
 
     def test_a_failed_build_fails_the_next_range(self: Self) -> None:
         self.error = psycopg2.errors.DiskFull("could not resize shared memory segment")
@@ -144,7 +169,36 @@ class IndexBuild(unittest.TestCase):
             build_future().result(5)
         with self.assertRaises(psycopg2.errors.DiskFull):
             bp.process_blocks(driver, 11, 20)
-        self.assertTrue(self.builds[0].closed)
+        self.assertTrue(all(c.closed for c in self.builds))
+
+    def test_builds_early_once_due_before_the_massive_sync_ends(self: Self) -> None:
+        self.release.set()
+        driver = DriverConnection("secret", caught_up=False)
+        bp.process_blocks(driver, 1, 10)
+        self.assertIsNone(bp._INDEX_BUILD)
+        driver.early_due = True
+        bp.process_blocks(driver, 11, 20)
+        build_future().result(5)
+        bp.process_blocks(driver, 21, 30)
+        self.assertEqual(len(self.build_connections()), 1)
+        self.assertEqual(sum("early_index_build_due" in s for s in driver.statements), 2)
+
+    def test_watches_the_build_on_its_own_autocommit_connection_until_it_ends(self: Self) -> None:
+        self.enterContext(mock.patch.object(bp, "EARLY_BUILD_WATCH_SECONDS", 0.01))
+        self.stops.append(CANCELLED)
+        with self.assertLogs("hivesense", "INFO") as logs:
+            bp.process_blocks(DriverConnection("secret", caught_up=False, early_due=True), 1, 10)
+            deadline = time.monotonic() + 5
+            while not any(CANCELLED in line for line in logs.output) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.release.set()
+            build_future().result(5)
+        self.assertIn(f"WARNING:hivesense:{CANCELLED}", logs.output)
+        watchers = [c for c in self.builds if c not in self.build_connections()]
+        self.assertEqual(len(watchers), 1)
+        self.assertTrue(watchers[0].calls)
+        self.assertEqual(set(watchers[0].calls), {(STOP, True)})
+        self.assertTrue(all(c.closed for c in self.builds))
 
 
 if __name__ == "__main__":

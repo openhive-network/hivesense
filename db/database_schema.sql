@@ -202,6 +202,12 @@ ALTER TABLE hivesense_app_status
   DROP COLUMN IF EXISTS deleted_posts_purged;
 ALTER TABLE hivesense_app_status
   ADD COLUMN IF NOT EXISTS max_window_chunks INT NOT NULL DEFAULT 300000; -- /posts/search from-block/to-block: largest window ranked (exactly), in chunks
+-- build the HNSW index before hivemind is live once this close to HAF's head, while
+-- hivemind syncs without indexes (0 = never early); see README.md, Index
+ALTER TABLE hivesense_app_status
+  ADD COLUMN IF NOT EXISTS hnsw_early_build_blocks INT NOT NULL DEFAULT 3000000;
+ALTER TABLE hivesense_app_status
+  ADD COLUMN IF NOT EXISTS hnsw_early_build_workers INT NOT NULL DEFAULT 8; -- most parallel workers an early HNSW build uses
 
 INSERT INTO hivesense_app_status
 (
@@ -241,7 +247,9 @@ INSERT INTO hivesense_app_status
   advisory_lock_namespace_begin,
   max_visible_sync_seq,
   syncing_embeddings,
-  sync_uuid
+  sync_uuid,
+  hnsw_early_build_blocks,
+  hnsw_early_build_workers
 )
 VALUES
 (
@@ -281,7 +289,9 @@ VALUES
     10000, -- advisory_lock_namespace_begin
     0,     -- max_visible_sync_seq
     NULL,  -- syncing_embeddings
-    NULL   -- sync_uuid
+    NULL,  -- sync_uuid
+    COALESCE(current_setting('PG_TEMP.HNSW_EARLY_BUILD_BLOCKS', TRUE)::INT, 3000000),
+    COALESCE(current_setting('PG_TEMP.HNSW_EARLY_BUILD_WORKERS', TRUE)::INT, 8)
 )
 ON CONFLICT (id)
 DO UPDATE SET
@@ -294,8 +304,10 @@ embedding_timeout_per_text = excluded.embedding_timeout_per_text,
 embedding_timeout_max = excluded.embedding_timeout_max,
 ef_floor = excluded.ef_floor,
 ef_multiplier = excluded.ef_multiplier,
-ef_ceiling = excluded.ef_ceiling;
--- only ollama host, embedding api, batch size, request timeouts and search sizing can be
+ef_ceiling = excluded.ef_ceiling,
+hnsw_early_build_blocks = excluded.hnsw_early_build_blocks,
+hnsw_early_build_workers = excluded.hnsw_early_build_workers;
+-- only ollama host, embedding api, batch size, request timeouts, search sizing and early HNSW build settings can be
 -- overridden by subsequent install; changing llm model or number of host requires resync
 
 CREATE SEQUENCE IF NOT EXISTS hivesense_app.batch_seq START 1;

@@ -5,7 +5,9 @@ import logging
 import requests
 import json
 import asyncio
+import contextlib
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from requests.exceptions import ChunkedEncodingError, ContentDecodingError, RequestException
 import psycopg
 from psycopg.rows import dict_row
@@ -25,6 +27,8 @@ CHAINS_URL = f"{API_URL}/sync-chains"
 EMBEDS_URL = f"{API_URL}/embedding-updates"
 
 BATCH = 1000
+# How often an early HNSW build is checked against hivemind's stage
+EARLY_BUILD_WATCH_SECONDS = 10
 # Smallest page the syncer shrinks to while replies arrive truncated
 MIN_PAGE_SIZE = 10
 RETRY_SLEEP = 3
@@ -720,16 +724,45 @@ def _apply_ops(cur: Any, resolved: list[ResolvedOp]) -> None:
         """, (list(plan.vectors),))
 
 
-async def create_indexes_with_live_notices(dsn) -> None:
-    """Run index creation in async mode with live notice output."""
-    # autocommit: the procedure commits between its steps, which it cannot do
-    # inside an explicit transaction block
+async def stop_early_build_while_running(dsn: str) -> None:
+    """Poll hivesense_app.stop_early_index_build() on a connection of its own
+    until cancelled, logging each cancel it reports."""
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as aconn:
-        # Register notice handler for async connection
-        aconn.add_notice_handler(notice_processor)
+        while True:
+            await asyncio.sleep(EARLY_BUILD_WATCH_SECONDS)
+            cur = await aconn.execute("SELECT hivesense_app.stop_early_index_build()")
+            row = await cur.fetchone()
+            if row is not None and row[0]:
+                logging.warning("%s", row[0])
 
-        async with aconn.cursor() as acur:
-            await acur.execute("CALL hivesense_app.ensure_indexes_are_created()")
+
+async def create_indexes_with_live_notices(dsn: str) -> None:
+    """Run index creation in async mode with live notice output, while
+    stop_early_build_while_running() watches an early build."""
+    watcher = asyncio.create_task(stop_early_build_while_running(dsn))
+    try:
+        # autocommit: the procedure commits between its steps, which it cannot do
+        # inside an explicit transaction block
+        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as aconn:
+            # Register notice handler for async connection
+            aconn.add_notice_handler(notice_processor)
+
+            async with aconn.cursor() as acur:
+                await acur.execute("CALL hivesense_app.ensure_indexes_are_created()")
+    finally:
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher
+
+
+def start_early_index_build() -> Future[None]:
+    """Run create_indexes_with_live_notices in a background thread: a cancelled
+    early build waits there for hivemind to be live, while the syncer applies on."""
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hnsw-build")
+    try:
+        return executor.submit(lambda: asyncio.run(create_indexes_with_live_notices(DB_DSN or "")))
+    finally:
+        executor.shutdown(wait=False)
 
 
 def ensure_context_detached(conn) -> None:
@@ -870,6 +903,7 @@ def main() -> None:
     last_seen_upstream_skips = None
     page_size = BATCH
     prefetch: _Prefetch | None = None
+    early_index_build: Future[None] | None = None
     while True:
         conn = ensure_connection_alive(conn)
         ensure_context_detached(conn)
@@ -1000,8 +1034,22 @@ def main() -> None:
             elapsed, ops_per_sec, batch_max_seq, last_seen_current_block_num
         )
 
-        # Optionally create indexes if caught up
-        if max_block is not None:
+        # Build the index early, in the background, while hivemind syncs
+        # without indexes and we are close enough to HAF's head
+        if early_index_build is None:
+            with conn.cursor() as cur:
+                cur.execute("SELECT hivesense_app.early_index_build_due()")
+                early_due = cur.fetchone()[0]
+            conn.commit()
+            if early_due:
+                logging.info("Building the HNSW index early in the background, while hivemind syncs without indexes")
+                early_index_build = start_early_index_build()
+        elif early_index_build.done():
+            early_index_build.result()  # re-raises the build's error
+
+        # Optionally create indexes if caught up (an early build in flight
+        # builds them itself)
+        if max_block is not None and early_index_build is None:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT created_at FROM hafd.blocks WHERE num = %s",
@@ -1020,7 +1068,7 @@ def main() -> None:
                         # through the wait for hivemind and the build
                         conn.commit()
                         # Use async function for index creation with live notices
-                        asyncio.run(create_indexes_with_live_notices(DB_DSN))
+                        asyncio.run(create_indexes_with_live_notices(DB_DSN or ""))
 
                         # Ensure main connection is still alive after long async operation
                         conn = ensure_connection_alive(conn)

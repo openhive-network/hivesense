@@ -22,12 +22,16 @@ durable atomically, so a crash re-delivers (at most) the current range.
 Re-processing a post is idempotent - store_post_embeddings replaces its
 vectors under a fresh sync_seq, exactly like an edit.
 
-At the massive -> live transition the HNSW index build
-(hivesense_app.ensure_indexes_are_created) is started once, on a connection of
-its own in a background thread: the procedure waits for hivemind to be live and
-commits between its steps, neither of which it can do inside the driver's
-transaction. Ranges keep being processed meanwhile (their inserts wait while the
-index is being built); a failed build is raised by the next range.
+At the massive -> live transition, or earlier once
+hivesense_app.early_index_build_due() says an early build may start, the HNSW
+index build (hivesense_app.ensure_indexes_are_created) is started once, on a
+connection of its own in a background thread: the procedure waits for hivemind
+to be live (unless it builds early) and commits between its steps, neither of
+which it can do inside the driver's transaction. Meanwhile another connection
+polls hivesense_app.stop_early_index_build(), which cancels an early build once
+hivemind leaves the stage it may overlap. Ranges keep being processed meanwhile
+(their inserts wait while the index is being built); a failed build is raised by
+the next range.
 
 Configuration (model, server, api style, batch size, parallelism, request
 timeouts) comes from hivesense_app.hivesense_app_status, read once per process.
@@ -38,6 +42,7 @@ import logging
 import os
 import socket
 import sys
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from http.client import HTTPException
@@ -72,6 +77,9 @@ MAX_RETRY_DELAY = 120
 # 1s per text) would cut a 100-text batch to 100s, while a loaded GPU pool can
 # legitimately take minutes on it.
 MIN_REQUEST_TIMEOUT = 300
+
+# How often an early HNSW build is checked against hivemind's stage.
+EARLY_BUILD_WATCH_SECONDS = 10
 
 # Posts per prep slice. Preparing (SQL chunking) and embedding (HTTP) run
 # pipelined: while the workers embed slice N's chunks, the main thread runs
@@ -244,15 +252,39 @@ class _NoticeLog:
         log.info("%s", notice.strip())
 
 
-def _build_indexes(dsn: str) -> None:
+def _stop_early_build_until(dsn: str, done: threading.Event) -> None:
+    """Poll hivesense_app.stop_early_index_build() on a connection of its own
+    until `done` is set, logging each cancel it reports."""
     conn = psycopg2.connect(dsn)
     try:
         conn.autocommit = True
-        conn.notices = _NoticeLog()
         with conn.cursor() as cur:
-            cur.execute("CALL hivesense_app.ensure_indexes_are_created()")
+            while not done.wait(EARLY_BUILD_WATCH_SECONDS):
+                cur.execute("SELECT hivesense_app.stop_early_index_build()")
+                stopped = cur.fetchone()[0]
+                if stopped:
+                    log.warning("%s", stopped)
     finally:
         conn.close()
+
+
+def _build_indexes(dsn: str) -> None:
+    done = threading.Event()
+    watcher = threading.Thread(target=_stop_early_build_until, args=(dsn, done),
+                               name="hnsw-early-build-watch", daemon=True)
+    watcher.start()
+    try:
+        conn = psycopg2.connect(dsn)
+        try:
+            conn.autocommit = True
+            conn.notices = _NoticeLog()
+            with conn.cursor() as cur:
+                cur.execute("CALL hivesense_app.ensure_indexes_are_created()")
+        finally:
+            conn.close()
+    finally:
+        done.set()
+        watcher.join()
     log.info("HNSW indexes ensured")
 
 
@@ -289,12 +321,20 @@ def process_blocks(conn, first_block, last_block) -> None:
         # Build the HNSW indexes at the massive -> live transition, or as soon as
         # this range reaches HAF's synced head (covers a --stop-at-block run that
         # ends inside the massive stage - the legacy scheduler built them on its
-        # block-limit exit); never while hived still replays.
+        # block-limit exit); never while hived still replays. Or earlier, while
+        # hivemind syncs without indexes and hivesense is close enough to HAF's
+        # head (early_index_build_due()).
         cur.execute("SELECT hivesense_app.massive_sync_finished('hivesense_app', %s)", (last_block,))
         if cur.fetchone()[0]:
             log.info("caught up (stage %s, block %s): ensuring HNSW indexes exist in the background "
                      "(waits for hivemind to be live; may take a while the first time)", stage, last_block)
             _INDEX_BUILD = _start_index_build(conn)
+        else:
+            cur.execute("SELECT hivesense_app.early_index_build_due()")
+            if cur.fetchone()[0]:
+                log.info("block %s: building the HNSW indexes early in the background, while hivemind "
+                         "syncs without indexes", last_block)
+                _INDEX_BUILD = _start_index_build(conn)
     elif _INDEX_BUILD.done():
         _INDEX_BUILD.result()  # re-raises the build's error
 

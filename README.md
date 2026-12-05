@@ -206,6 +206,30 @@ The index build sets `maintenance_work_mem` to its graph's estimated size (plus 
 and the build spills to disk, which is much slower. A mainnet-size graph needs more than 8 GB of `/dev/shm`;
 the build's log names the size it needs.
 
+The build is one `CREATE INDEX`, which holds an xid and a snapshot (`backend_xid` and `backend_xmin` in
+`pg_stat_activity`, its parallel workers too) for its whole run, and so keeps vacuum from removing any row deleted
+meanwhile. It therefore never overlaps hivemind's index restore, finalization or catch-up: it starts either once
+hivemind is live, or early, while hivemind's HAF stage is `MASSIVE_WITHOUT_INDEXES` (hivemind's indexes are dropped
+and it runs no `CREATE INDEX` and no finalization) and hivesense is within `--hnsw-early-build-blocks` (default
+3,000,000, 0 = only once hivemind is live) of HAF's head. hivemind leaves that stage 2,000,000 blocks from the head, so
+an early build finishes before hivemind goes live and hivesense goes live with it. An early build shares the host with
+hivemind's massive sync and hived's replay, so it uses at most `--hnsw-early-build-workers` (default 8) parallel
+workers. The block processor and the syncer watch an early build on a second connection
+(`hivesense_app.stop_early_index_build()`, every 10 s) and cancel it once hivemind leaves `MASSIVE_WITHOUT_INDEXES`.
+The procedure then waits for hivemind to be live and builds the index there, as it would without the early build.
+
+Each vector stored after the build goes into the built index as a single-row insert, which costs much more than its
+share of a build. On pgvector 0.8.7 and PostgreSQL 17, with random vectors and a single backend inserting
+1000-row statements:
+
+| index | build, 8 parallel workers | inserts into the built index |
+|---|---|---|
+| halfvec(128), m=16, ef_construction=200 (1M vectors) | 3,866 vectors/s (430 per process) | 178 vectors/s |
+| halfvec(128), m=32, ef_construction=400 (500k vectors) | 1,154 vectors/s (128 per process) | 40 vectors/s |
+
+That is 22-29 times the wall-clock time per vector of a parallel build. Keep `--hnsw-early-build-blocks` small enough
+that the vectors of those last blocks are inserted before hivemind goes live.
+
 ### Vectorization
 
 - Only root posts are vectorized
