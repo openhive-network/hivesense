@@ -1041,7 +1041,7 @@ def main() -> None:
         )
 
         # Build the index early, in the background, while hivemind syncs
-        # without indexes and we are close enough to HAF's head
+        # without indexes and we are close enough to the chain's estimated head
         if early_index_build is None:
             with conn.cursor() as cur:
                 cur.execute("SELECT hivesense_app.early_index_build_due()")

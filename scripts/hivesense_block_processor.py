@@ -328,8 +328,8 @@ def process_blocks(conn, first_block, last_block) -> None:
         # this range reaches HAF's synced head (covers a --stop-at-block run that
         # ends inside the massive stage - the legacy scheduler built them on its
         # block-limit exit); never while hived still replays. Or earlier, while
-        # hivemind syncs without indexes and hivesense is close enough to HAF's
-        # head (early_index_build_due()).
+        # hivemind syncs without indexes and hivesense is close enough to the
+        # chain's estimated head (early_index_build_due()).
         cur.execute("SELECT hivesense_app.massive_sync_finished('hivesense_app', %s)", (last_block,))
         if cur.fetchone()[0]:
             log.info("caught up (stage %s, block %s): ensuring HNSW indexes exist in the background "

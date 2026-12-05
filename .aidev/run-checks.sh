@@ -877,9 +877,15 @@ build_index_once_hivemind_finalized() (
 
 # The early HNSW build, with hivemind's finalization marker at its seed 1 so that
 # only the early window lets a build start. hivemind's stage is set where
-# hive.app_next_iteration records it (hafd.contexts.loop). With the index dropped:
-# no early build is due in MASSIVE_WITH_INDEXES, nor with hnsw_early_build_blocks
-# 0; one is in MASSIVE_WITHOUT_INDEXES. ensure_indexes_are_created() then builds
+# hive.app_next_iteration records it (hafd.contexts.loop). HAF's consistent block
+# is a block added one past HAF's last (on the empty test stack, within the
+# window of hivesense), whose created_at sets hive.get_estimated_hive_head_block()
+# (one block per 3 s since); both are put back afterwards.
+# With the index dropped: no early build is due in MASSIVE_WITH_INDEXES, nor with
+# hnsw_early_build_blocks 0, nor while HAF replays (the estimate 3,001,000 blocks
+# ahead of hivesense, though its consistent block is within the window), and its
+# wait reason names that estimate; one is in MASSIVE_WITHOUT_INDEXES with the
+# estimate 2,999,000 blocks ahead. ensure_indexes_are_created() then builds
 # early, held at its CREATE INDEX by a session locking posts_vectors, under
 # early_index_build_application_name(); stop_early_index_build() leaves it alone
 # while the stage holds and cancels it once hivemind is in MASSIVE_WITH_INDEXES,
@@ -892,17 +898,22 @@ build_index_once_hivemind_finalized() (
 # hnsw_early_build_workers = 1 parallel worker. hivemind's state and the early settings are put back
 # afterwards, pass or fail; the index is left built.
 early_index_build_checks() (
-    local head name log="$out/index_build_early.log" pid got i killed_at elapsed rc=0
+    local head name log="$out/index_build_early.log" pid got i killed_at elapsed block rc=0
     local client_check="set client_connection_check_interval = '10s'"
     query "drop table if exists public.hivesense_test_saved_state;
            create table public.hivesense_test_saved_state as
            select c.loop, c.current_block_num, h.last_completed_block_num,
-                  s.hnsw_early_build_blocks, s.hnsw_early_build_workers
-             from hafd.contexts c, hivemind_app.hive_state h, hivesense_app.hivesense_app_status s
+                  s.hnsw_early_build_blocks, s.hnsw_early_build_workers,
+                  hs.consistent_block, coalesce((select max(num) from hafd.blocks), 0) + 1 as test_block
+             from hafd.contexts c, hivemind_app.hive_state h, hivesense_app.hivesense_app_status s, hafd.hive_state hs
             where c.name = 'hivemind_app'" > /dev/null || exit 1
     restore_state() {
         query "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'hivesense_test_lock'" > /dev/null
-        query "update hafd.contexts c set loop = t.loop, current_block_num = t.current_block_num
+        query "set session_replication_role = replica;
+               update hafd.hive_state h set consistent_block = t.consistent_block
+                 from public.hivesense_test_saved_state t;
+               delete from hafd.blocks b using public.hivesense_test_saved_state t where b.num = t.test_block;
+               update hafd.contexts c set loop = t.loop, current_block_num = t.current_block_num
                  from public.hivesense_test_saved_state t where c.name = 'hivemind_app';
                update hivemind_app.hive_state h set last_completed_block_num = t.last_completed_block_num
                  from public.hivesense_test_saved_state t;
@@ -918,24 +929,51 @@ early_index_build_checks() (
     due() {
         query "select hivesense_app.early_index_build_due()"
     }
+    # created_at of HAF's consistent block such that the estimated head block is
+    # $1 blocks ahead of hivesense
+    set_estimate_ahead() {
+        query "update hafd.blocks set created_at = now()::timestamp - make_interval(secs => 3 * ($1 + $block - num))
+                where num = (select consistent_block from hafd.hive_state)" > /dev/null
+    }
+    block="$(query "select hive.app_get_current_block_num('hivesense_app')")" || exit 1
+    query "set session_replication_role = replica;
+           insert into hafd.blocks(num, hash, prev, created_at, producer_account_id, transaction_merkle_root,
+                                   witness_signature, signing_key, hbd_interest_rate, total_vesting_fund_hive,
+                                   total_vesting_shares, total_reward_fund_hive, virtual_supply, current_supply,
+                                   current_hbd_supply, dhf_interval_ledger)
+           select test_block, '\\x00', '\\x00', now()::timestamp, 0, '\\x00', '\\x00', '', 0, 0, 0, 0, 0, 0, 0, 0
+             from public.hivesense_test_saved_state;
+           update hafd.hive_state set consistent_block = (select test_block from public.hivesense_test_saved_state)" \
+        > /dev/null || exit 1
     head="$(query "select coalesce(consistent_block, 0) from hafd.hive_state")" || exit 1
     name="$(query "select hivesense_app.get_hnsw_index_name()")" || exit 1
     query "drop index if exists hivesense_app.$name;
            update hivemind_app.hive_state set last_completed_block_num = 1;
            update hivesense_app.hivesense_app_status set hnsw_early_build_blocks = 3000000, hnsw_early_build_workers = 1" > /dev/null || exit 1
 
+    set_estimate_ahead 2999000 || exit 1
     set_stage MASSIVE_WITH_INDEXES || exit 1
     got="$(due)" || exit 1
     query "update hivesense_app.hivesense_app_status set hnsw_early_build_blocks = 0" > /dev/null || exit 1
     set_stage MASSIVE_WITHOUT_INDEXES || exit 1
     got="$got,$(due)" || exit 1
     query "update hivesense_app.hivesense_app_status set hnsw_early_build_blocks = 3000000" > /dev/null || exit 1
+    set_estimate_ahead 3001000 || exit 1
     got="$got,$(due)" || exit 1
-    if [ "$got" != "f,f,t" ]; then
-        echo "FAIL: early_index_build_due() in MASSIVE_WITH_INDEXES, with hnsw_early_build_blocks 0, in MASSIVE_WITHOUT_INDEXES: '$got', expected 'f,f,t'"
+    set_estimate_ahead 2999000 || exit 1
+    got="$got,$(due)" || exit 1
+    if [ "$got" != "f,f,f,t" ]; then
+        echo "FAIL: early_index_build_due() in MASSIVE_WITH_INDEXES, with hnsw_early_build_blocks 0, in MASSIVE_WITHOUT_INDEXES 3,001,000 then 2,999,000 blocks behind the estimated head: '$got', expected 'f,f,f,t'"
         exit 1
     fi
-    echo "ok: an early build is due only in MASSIVE_WITHOUT_INDEXES with hnsw_early_build_blocks above 0"
+    set_estimate_ahead 3001000 || exit 1
+    got="$(query "select hivesense_app.early_index_build_wait_reason()")" || exit 1
+    set_estimate_ahead 2999000 || exit 1
+    if ! [[ "$got" =~ ^hivesense\ is\ at\ block\ $block,\ 30010[0-9][0-9]\ blocks\ behind\ the\ estimated\ head\ block\ [0-9]+\ \(hnsw_early_build_blocks\ =\ 3000000\)$ ]]; then
+        echo "FAIL: early_index_build_wait_reason() while HAF replays (consistent block $head, hivesense at $block): '$got', expected it to measure against the estimated head block"
+        exit 1
+    fi
+    echo "ok: an early build is due only in MASSIVE_WITHOUT_INDEXES with hnsw_early_build_blocks above 0, within it of the estimated head block, not of HAF's consistent block"
 
     PGAPPNAME=hivesense_test_lock psql "$ADMIN_URL" -v ON_ERROR_STOP=on -q -c "begin" \
         -c "lock table hivesense_app.posts_vectors in row exclusive mode" -c "select pg_sleep(300)" > /dev/null 2>&1 &
@@ -1056,6 +1094,9 @@ early_index_build_checks() (
     cat "$log"
     if ! grep -qF "building the HNSW index early" "$log" || grep -qF "Waiting to build the HNSW index" "$log"; then
         echo "FAIL: ensure_indexes_are_created() in MASSIVE_WITHOUT_INDEXES did not build early without waiting"
+        rc=1
+    elif ! grep -qE "hivesense, at block $block, is within hnsw_early_build_blocks of the estimated head block [0-9]+ \(HAF's block $head\)" "$log"; then
+        echo "FAIL: the early build's notice does not name the estimated head block it measured against"
         rc=1
     elif ! grep -qF "Setting max_parallel_maintenance_workers to 1 " "$log"; then
         echo "FAIL: the early build did not cap its parallel workers at hnsw_early_build_workers = 1"

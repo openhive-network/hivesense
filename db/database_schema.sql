@@ -202,7 +202,7 @@ ALTER TABLE hivesense_app_status
   DROP COLUMN IF EXISTS deleted_posts_purged;
 ALTER TABLE hivesense_app_status
   ADD COLUMN IF NOT EXISTS max_window_chunks INT NOT NULL DEFAULT 300000; -- /posts/search from-block/to-block: largest window ranked (exactly), in chunks
--- build the HNSW index before hivemind is live once this close to HAF's head, while
+-- build the HNSW index before hivemind is live once this close to the chain's estimated head, while
 -- hivemind syncs without indexes (0 = never early); see README.md, Index
 ALTER TABLE hivesense_app_status
   ADD COLUMN IF NOT EXISTS hnsw_early_build_blocks INT NOT NULL DEFAULT 3000000;
