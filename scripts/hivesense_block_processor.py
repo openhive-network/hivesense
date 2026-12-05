@@ -81,6 +81,11 @@ MIN_REQUEST_TIMEOUT = 300
 # How often an early HNSW build is checked against hivemind's stage.
 EARLY_BUILD_WATCH_SECONDS = 10
 
+# Set on the build's connection before its CALL: the backend then ends an early
+# build within this long of losing this process, which the watchdog above dies
+# with. ensure_indexes_are_created() builds early only with it set.
+BUILD_CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
+
 # Posts per prep slice. Preparing (SQL chunking) and embedding (HTTP) run
 # pipelined: while the workers embed slice N's chunks, the main thread runs
 # prepare_post_chunks for slice N+1 on the driver's connection - the GPUs no
@@ -279,6 +284,7 @@ def _build_indexes(dsn: str) -> None:
             conn.autocommit = True
             conn.notices = _NoticeLog()
             with conn.cursor() as cur:
+                cur.execute(BUILD_CLIENT_CHECK)
                 cur.execute("CALL hivesense_app.ensure_indexes_are_created()")
         finally:
             conn.close()

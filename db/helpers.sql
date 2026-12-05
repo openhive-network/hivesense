@@ -565,8 +565,13 @@ $$;
 -- massive sync and hived's replay, so it uses at most hnsw_early_build_workers
 -- parallel workers, and it runs under early_index_build_application_name() for
 -- stop_early_index_build() to cancel once hivemind leaves the early window; a
--- cancelled early build waits for hivemind to be live and builds again. Commits
--- between its steps, so it must be called outside an explicit transaction block
+-- cancelled early build waits for hivemind to be live and builds again. An
+-- early build also needs the session's client_connection_check_interval above
+-- 0 when the CALL starts (PostgreSQL arms that check per top-level statement, so
+-- setting it in here would not cover this CALL): it then ends within that
+-- interval of its client going away, rather than running on, horizon pinned,
+-- into hivemind's index restore. Without it the procedure waits for hivemind to
+-- be live, as after a cancel. Commits between its steps, so it must be called outside an explicit transaction block
 -- (autocommit, or from a procedure itself called that way): the build then runs
 -- in a transaction of its own.
 CREATE OR REPLACE PROCEDURE ENSURE_INDEXES_ARE_CREATED()
@@ -579,6 +584,8 @@ DECLARE
     __last_wait_notice TIMESTAMPTZ;
     __early BOOLEAN;
     __early_cancelled BOOLEAN := FALSE;
+    __client_check_armed BOOLEAN := COALESCE(
+        (SELECT setting::INT > 0 FROM pg_settings WHERE name = 'client_connection_check_interval'), FALSE);
     __built BOOLEAN := FALSE;
     __application_name TEXT := CURRENT_SETTING('application_name');
     __max_parallel_workers INT;
@@ -628,8 +635,17 @@ BEGIN
         __wait_started := NULL;
         __last_wait_notice := NULL;
         LOOP
-            __wait_reason := CASE WHEN __early_cancelled THEN hivesense_app.hivemind_live_wait_reason()
-                                  ELSE hivesense_app.index_build_wait_reason() END;
+            IF __early_cancelled THEN
+                __wait_reason := hivesense_app.hivemind_live_wait_reason();
+            ELSIF NOT __client_check_armed THEN
+                __wait_reason := hivesense_app.hivemind_live_wait_reason();
+                IF __wait_reason IS NOT NULL AND hivesense_app.early_index_build_wait_reason() IS NULL THEN
+                    __wait_reason := __wait_reason || '; no early build: client_connection_check_interval was 0 when this CALL started,'
+                                     || ' so the build would outlive a lost client';
+                END IF;
+            ELSE
+                __wait_reason := hivesense_app.index_build_wait_reason();
+            END IF;
             EXIT WHEN __wait_reason IS NULL;
             IF __wait_started IS NULL THEN
                 __wait_started := CLOCK_TIMESTAMP();

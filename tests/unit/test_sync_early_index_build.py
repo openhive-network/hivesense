@@ -24,6 +24,7 @@ sys.path.insert(0, os.getcwd())  # the syncer image keeps sync_embeddings.py in 
 import sync_embeddings as s
 
 CALL = "CALL hivesense_app.ensure_indexes_are_created()"
+CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
 STOP = "SELECT hivesense_app.stop_early_index_build()"
 CANCELLED = "cancelled the early HNSW build (pid 7): hivemind is in stage MASSIVE_WITH_INDEXES, not MASSIVE_WITHOUT_INDEXES"
 
@@ -101,7 +102,7 @@ class EarlyIndexBuild(unittest.TestCase):
         self.assertIn(f"WARNING:root:{CANCELLED}", logs.output)
         builds, watchers = self.of(CALL), self.of(STOP)
         self.assertEqual(len(builds), 1)
-        self.assertEqual(builds[0].calls, [(CALL, True)])
+        self.assertEqual(builds[0].calls, [(CLIENT_CHECK, True), (CALL, True)])
         self.assertEqual(len(watchers), 1)
         self.assertEqual(set(watchers[0].calls), {(STOP, True)})
         self.assertTrue(all(c.closed for c in self.connections))
