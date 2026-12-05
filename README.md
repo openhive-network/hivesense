@@ -217,6 +217,11 @@ hivemind's massive sync and hived's replay, so it uses at most `--hnsw-early-bui
 workers. The block processor and the syncer watch an early build on a second connection
 (`hivesense_app.stop_early_index_build()`, every 10 s) and cancel it once hivemind leaves `MASSIVE_WITHOUT_INDEXES`.
 The procedure then waits for hivemind to be live and builds the index there, as it would without the early build.
+That watchdog dies with its process, so the build's own connection sets `client_connection_check_interval = '10s'`
+before its `CALL`: PostgreSQL (14+, on Linux) then aborts the build within 10 s of the client going away, instead of
+letting it run on into hivemind's index restore. PostgreSQL arms that check only when a top-level statement starts,
+so the procedure cannot set it for itself; it builds early only when the session had it set at the `CALL`, and
+otherwise waits for hivemind to be live.
 
 Each vector stored after the build goes into the built index as a single-row insert, which costs much more than its
 share of a build. On pgvector 0.8.7 and PostgreSQL 17, with random vectors and a single backend inserting

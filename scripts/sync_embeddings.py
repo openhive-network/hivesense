@@ -29,6 +29,11 @@ EMBEDS_URL = f"{API_URL}/embedding-updates"
 BATCH = 1000
 # How often an early HNSW build is checked against hivemind's stage
 EARLY_BUILD_WATCH_SECONDS = 10
+
+# Set on the build's connection before its CALL: the backend then ends an early
+# build within this long of losing this process, which the watchdog dies with.
+# ensure_indexes_are_created() builds early only with it set.
+BUILD_CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
 # Smallest page the syncer shrinks to while replies arrive truncated
 MIN_PAGE_SIZE = 10
 RETRY_SLEEP = 3
@@ -748,6 +753,7 @@ async def create_indexes_with_live_notices(dsn: str) -> None:
             aconn.add_notice_handler(notice_processor)
 
             async with aconn.cursor() as acur:
+                await acur.execute(BUILD_CLIENT_CHECK)
                 await acur.execute("CALL hivesense_app.ensure_indexes_are_created()")
     finally:
         watcher.cancel()

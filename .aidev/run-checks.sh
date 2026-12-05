@@ -885,11 +885,15 @@ build_index_once_hivemind_finalized() (
 # while the stage holds and cancels it once hivemind is in MASSIVE_WITH_INDEXES,
 # and the procedure logs the cancel and waits for hivemind to be live, building
 # nothing; with the lock gone and the marker moved it builds. With the index
-# dropped again it builds early at once with hnsw_early_build_workers = 1
-# parallel worker. hivemind's state and the early settings are put back
+# dropped again: without client_connection_check_interval set before its CALL
+# it waits for hivemind instead of building early; with it at 2s, an early
+# build held at its lock whose psql is killed ends within 5 s while hivemind is
+# still in MASSIVE_WITHOUT_INDEXES; then it builds early at once with
+# hnsw_early_build_workers = 1 parallel worker. hivemind's state and the early settings are put back
 # afterwards, pass or fail; the index is left built.
 early_index_build_checks() (
-    local head name log="$out/index_build_early.log" pid got i rc=0
+    local head name log="$out/index_build_early.log" pid got i killed_at elapsed rc=0
+    local client_check="set client_connection_check_interval = '10s'"
     query "drop table if exists public.hivesense_test_saved_state;
            create table public.hivesense_test_saved_state as
            select c.loop, c.current_block_num, h.last_completed_block_num,
@@ -935,7 +939,7 @@ early_index_build_checks() (
 
     PGAPPNAME=hivesense_test_lock psql "$ADMIN_URL" -v ON_ERROR_STOP=on -q -c "begin" \
         -c "lock table hivesense_app.posts_vectors in row exclusive mode" -c "select pg_sleep(300)" > /dev/null 2>&1 &
-    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "call hivesense_app.ensure_indexes_are_created()" > "$log" 2>&1 &
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "$client_check" -c "call hivesense_app.ensure_indexes_are_created()" > "$log" 2>&1 &
     pid=$!
     for i in $(seq 60); do
         got="$(query "select wait_event_type from pg_stat_activity
@@ -987,7 +991,67 @@ early_index_build_checks() (
     set_stage MASSIVE_WITHOUT_INDEXES || exit 1
     query "drop index hivesense_app.$name;
            update hivemind_app.hive_state set last_completed_block_num = 1" > /dev/null || exit 1
-    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "call hivesense_app.ensure_indexes_are_created()" > "$log" 2>&1 \
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "call hivesense_app.ensure_indexes_are_created()" > "$log" 2>&1 &
+    pid=$!
+    for i in $(seq 40); do
+        grep -qF "no early build: client_connection_check_interval was 0" "$log" && break
+        sleep 0.5
+    done
+    got="$(query "select count(*) from pg_stat_activity
+                   where application_name = hivesense_app.early_index_build_application_name()")" || exit 1
+    query "select pg_terminate_backend(pid) from pg_stat_activity
+            where query ilike 'call hivesense_app.ensure_indexes_are_created()%'" > /dev/null || exit 1
+    wait "$pid"
+    if ! grep -qF "no early build: client_connection_check_interval was 0" "$log" || [ "$got" != 0 ] \
+       || [ "$(query "select to_regclass('hivesense_app.$name') is not null")" != f ]; then
+        cat "$log"
+        echo "FAIL: ensure_indexes_are_created() without client_connection_check_interval did not wait for hivemind instead of building early"
+        rc=1
+    else
+        echo "ok: ensure_indexes_are_created() builds early only with client_connection_check_interval set, else waits for hivemind"
+    fi
+
+    PGAPPNAME=hivesense_test_lock psql "$ADMIN_URL" -v ON_ERROR_STOP=on -q -c "begin" \
+        -c "lock table hivesense_app.posts_vectors in row exclusive mode" -c "select pg_sleep(300)" > /dev/null 2>&1 &
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "set client_connection_check_interval = '2s'" \
+        -c "call hivesense_app.ensure_indexes_are_created()" > "$log" 2>&1 &
+    pid=$!
+    for i in $(seq 60); do
+        got="$(query "select wait_event_type from pg_stat_activity
+                       where application_name = hivesense_app.early_index_build_application_name()")" || exit 1
+        [ "$got" = Lock ] && break
+        sleep 0.5
+    done
+    if [ "$got" != Lock ]; then
+        cat "$log"
+        echo "FAIL: no session waited at its early CREATE INDEX before its client was killed (wait_event_type '$got')"
+        exit 1
+    fi
+    kill -KILL "$pid"
+    wait "$pid"
+    killed_at="$(date +%s)"
+    for i in $(seq 40); do
+        got="$(query "select count(*) from pg_stat_activity
+                       where application_name = hivesense_app.early_index_build_application_name()")" || exit 1
+        [ "$got" = 0 ] && break
+        sleep 0.25
+    done
+    elapsed=$(( $(date +%s) - killed_at ))
+    if [ "$got" != 0 ] || [ "$elapsed" -gt 5 ]; then
+        echo "FAIL: the early build's backend ran on ${elapsed}s after its client was killed (client_connection_check_interval 2s; backends left: $got)"
+        rc=1
+    elif [ "$(query "select hive.get_current_stage_name('hivemind_app')")" != MASSIVE_WITHOUT_INDEXES ]; then
+        echo "FAIL: hivemind's stage left MASSIVE_WITHOUT_INDEXES during the killed-client check"
+        rc=1
+    elif [ "$(query "select to_regclass('hivesense_app.$name') is not null")" != f ]; then
+        echo "FAIL: the HNSW index exists after its early build lost its client"
+        rc=1
+    else
+        echo "ok: an early build whose client is killed ends ${elapsed}s later (client_connection_check_interval 2s), hivemind still in MASSIVE_WITHOUT_INDEXES"
+    fi
+    query "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'hivesense_test_lock'" > /dev/null || exit 1
+
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "$client_check" -c "call hivesense_app.ensure_indexes_are_created()" > "$log" 2>&1 \
         || { cat "$log"; echo "FAIL: the early ensure_indexes_are_created() failed"; exit 1; }
     cat "$log"
     if ! grep -qF "building the HNSW index early" "$log" || grep -qF "Waiting to build the HNSW index" "$log"; then

@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "scripts"
 import hivesense_block_processor as bp
 
 CALL = "CALL hivesense_app.ensure_indexes_are_created()"
+CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
 STOP = "SELECT hivesense_app.stop_early_index_build()"
 CANCELLED = "cancelled the early HNSW build (pid 7): hivemind is in stage MASSIVE_WITH_INDEXES, not MASSIVE_WITHOUT_INDEXES"
 
@@ -96,6 +97,8 @@ class BuildConnection:
         if sql == STOP:
             self.result = (self.stops.pop(0) if self.stops else None,)
             return
+        if sql != CALL:
+            return
         self.notices.append("NOTICE:  Waiting to build the HNSW index (for 00:00:00): hivemind is busy\n")
         self.release.wait(5)
         if self.error is not None:
@@ -146,7 +149,7 @@ class IndexBuild(unittest.TestCase):
         self.assertNotIn(CALL, driver.statements)
         self.assertEqual(len(self.build_connections()), 1)
         build = self.build_connections()[0]
-        self.assertEqual(build.calls, [(CALL, True)])
+        self.assertEqual(build.calls, [(CLIENT_CHECK, True), (CALL, True)])
         self.assertTrue(all(c.closed for c in self.builds))
         self.assertEqual(psycopg2.extensions.parse_dsn(build.dsn),
                          {"host": "haf", "user": "hivesense_owner", "dbname": "haf_block_log", "password": "secret"})
