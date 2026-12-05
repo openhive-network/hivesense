@@ -446,10 +446,17 @@ $$;
 
 -- Why an early build must not start now, or NULL once it may: outside
 -- early_index_build_conflict()'s window, or while hivesense is more than
--- hnsw_early_build_blocks (0 = never build early) behind HAF's head. Every
--- vector stored after the build goes into the built index one row at a time,
--- several times slower per vector than the build (README.md, Index), so the
--- build should wait until most of the vectors are in.
+-- hnsw_early_build_blocks (0 = never build early) behind the chain's estimated
+-- head block, hive.get_estimated_hive_head_block(), or while HAF has no
+-- consistent block to estimate it from. Every vector stored after the build goes
+-- into the built index one row at a time, several times slower per vector than
+-- the build (README.md, Index), so the build should wait until most of the
+-- vectors are in. The distance is measured to where the massive sync ends, not
+-- to HAF's consistent_block: during a replay that trails just ahead of the apps,
+-- so every block would be within the window. hivemind's own stage choice
+-- (hive.analyze_stages) measures against the same estimate. Replaying an old
+-- block log makes the estimate overshoot the replay's end, so the early build
+-- then never fires and the index is built once hivemind is live, as without it.
 CREATE OR REPLACE FUNCTION hivesense_app.early_index_build_wait_reason()
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -459,7 +466,7 @@ $$
 DECLARE
     __max_distance INT := (SELECT hnsw_early_build_blocks FROM hivesense_app.hivesense_app_status LIMIT 1);
     __block INT := hive.app_get_current_block_num('hivesense_app');
-    __head_block INT := (SELECT consistent_block FROM hafd.hive_state);
+    __target_block INT := hive.get_estimated_hive_head_block();
     __conflict TEXT;
 BEGIN
     IF COALESCE(__max_distance, 0) <= 0 THEN
@@ -469,9 +476,12 @@ BEGIN
     IF __conflict IS NOT NULL THEN
         RETURN __conflict;
     END IF;
-    IF __block < __head_block - __max_distance THEN
-        RETURN FORMAT('hivesense is at block %s, %s blocks behind HAF''s head block %s (hnsw_early_build_blocks = %s)',
-                      __block, __head_block - __block, __head_block, __max_distance);
+    IF __target_block IS NULL THEN
+        RETURN 'HAF has no consistent block to estimate the head block from';
+    END IF;
+    IF __block < __target_block - __max_distance THEN
+        RETURN FORMAT('hivesense is at block %s, %s blocks behind the estimated head block %s (hnsw_early_build_blocks = %s)',
+                      __block, __target_block - __block, __target_block, __max_distance);
     END IF;
     RETURN NULL;
 END;
@@ -660,7 +670,8 @@ BEGIN
         END LOOP;
         __early := hivesense_app.hivemind_live_wait_reason() IS NOT NULL;
         IF __early THEN
-            RAISE NOTICE 'hivemind syncs without indexes and hivesense is within hnsw_early_build_blocks of HAF''s head block %: building the HNSW index early, after waiting %',
+            RAISE NOTICE 'hivemind syncs without indexes and hivesense, at block %, is within hnsw_early_build_blocks of the estimated head block % (HAF''s block %): building the HNSW index early, after waiting %',
+                         hive.app_get_current_block_num('hivesense_app'), hive.get_estimated_hive_head_block(),
                          (SELECT consistent_block FROM hafd.hive_state),
                          COALESCE(DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started), INTERVAL '0');
         ELSIF __wait_started IS NOT NULL THEN

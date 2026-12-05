@@ -211,7 +211,10 @@ The build is one `CREATE INDEX`, which holds an xid and a snapshot (`backend_xid
 meanwhile. It therefore never overlaps hivemind's index restore, finalization or catch-up: it starts either once
 hivemind is live, or early, while hivemind's HAF stage is `MASSIVE_WITHOUT_INDEXES` (hivemind's indexes are dropped
 and it runs no `CREATE INDEX` and no finalization) and hivesense is within `--hnsw-early-build-blocks` (default
-3,000,000, 0 = only once hivemind is live) of HAF's head. hivemind leaves that stage 2,000,000 blocks from the head, so
+3,000,000, 0 = only once hivemind is live) of the chain's estimated head block (`hive.get_estimated_hive_head_block()`:
+HAF's consistent block plus one block per 3 s since it was produced), not of HAF's consistent block, which during a
+replay is only just ahead of the apps (a replay of a block log that ends long before today never comes within the
+window of that estimate, so it builds no early index). hivemind leaves that stage 2,000,000 blocks from the same estimate, so
 an early build finishes before hivemind goes live and hivesense goes live with it. An early build shares the host with
 hivemind's massive sync and hived's replay, so it uses at most `--hnsw-early-build-workers` (default 8) parallel
 workers. The block processor and the syncer watch an early build on a second connection
