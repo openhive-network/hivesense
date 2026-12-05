@@ -389,15 +389,16 @@ BEGIN
 END;
 $$;
 
--- Why an index build must not start yet, or NULL once it may. The HNSW build is
--- one statement that holds its snapshot, and so the database's xmin horizon, for
--- up to hours; run while hivemind finalizes its massive sync or catches up after
+-- Why the build must not start yet on the way that waits for hivemind to be
+-- live, or NULL once it may. The HNSW build is one statement that holds an xid
+-- and its snapshot, and so the database's xmin horizon, for up to hours; run while
+-- hivemind restores its indexes, finalizes its massive sync or catches up after
 -- downtime, it keeps hivemind's vacuums from removing dead rows and stalls its
 -- CREATE INDEX CONCURRENTLY steps. hivemind has finished its first finalization
 -- once hive_state.last_completed_block_num leaves its seed value 1
 -- (SEED_LAST_COMPLETED_BLOCK, hivemind's hive/db/schema.py), and is live once its
 -- context is within 100 blocks of HAF's head.
-CREATE OR REPLACE FUNCTION hivesense_app.index_build_wait_reason()
+CREATE OR REPLACE FUNCTION hivesense_app.hivemind_live_wait_reason()
 RETURNS TEXT
 LANGUAGE plpgsql
 STABLE
@@ -420,10 +421,154 @@ BEGIN
 END;
 $$;
 
--- Builds the HNSW index unless it exists, after waiting for hivemind to be live
--- (index_build_wait_reason()). Commits between its steps, so it must be called
--- outside an explicit transaction block (autocommit, or from a procedure itself
--- called that way): the build then runs in a transaction of its own.
+-- Why an early build (one that does not wait for hivemind to be live) must not
+-- run now, or NULL while it may: only while hivemind is in its stage
+-- MASSIVE_WITHOUT_INDEXES (hivemind's hive/indexer/hive_db/haf_functions.py).
+-- There its indexes are dropped and it runs no CREATE INDEX, no finalization and
+-- no vacuum but a rare boundary vacuum of hive_post_data; its index restore
+-- starts in the next stage, MASSIVE_WITH_INDEXES. stop_early_index_build()
+-- cancels an early build once this stops being NULL.
+CREATE OR REPLACE FUNCTION hivesense_app.early_index_build_conflict()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+DECLARE
+    __stage TEXT := hive.get_current_stage_name('hivemind_app');
+BEGIN
+    IF __stage IS DISTINCT FROM 'MASSIVE_WITHOUT_INDEXES' THEN
+        RETURN FORMAT('hivemind is in stage %s, not MASSIVE_WITHOUT_INDEXES', COALESCE(__stage, 'unknown'));
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+-- Why an early build must not start now, or NULL once it may: outside
+-- early_index_build_conflict()'s window, or while hivesense is more than
+-- hnsw_early_build_blocks (0 = never build early) behind HAF's head. Every
+-- vector stored after the build goes into the built index one row at a time,
+-- several times slower per vector than the build (README.md, Index), so the
+-- build should wait until most of the vectors are in.
+CREATE OR REPLACE FUNCTION hivesense_app.early_index_build_wait_reason()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+DECLARE
+    __max_distance INT := (SELECT hnsw_early_build_blocks FROM hivesense_app.hivesense_app_status LIMIT 1);
+    __block INT := hive.app_get_current_block_num('hivesense_app');
+    __head_block INT := (SELECT consistent_block FROM hafd.hive_state);
+    __conflict TEXT;
+BEGIN
+    IF COALESCE(__max_distance, 0) <= 0 THEN
+        RETURN 'early builds are off (hnsw_early_build_blocks = 0)';
+    END IF;
+    __conflict := hivesense_app.early_index_build_conflict();
+    IF __conflict IS NOT NULL THEN
+        RETURN __conflict;
+    END IF;
+    IF __block < __head_block - __max_distance THEN
+        RETURN FORMAT('hivesense is at block %s, %s blocks behind HAF''s head block %s (hnsw_early_build_blocks = %s)',
+                      __block, __head_block - __block, __head_block, __max_distance);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+-- Whether the HNSW index is missing and an early build may start now, which a
+-- client checks cheaply before calling ENSURE_INDEXES_ARE_CREATED() early.
+CREATE OR REPLACE FUNCTION hivesense_app.early_index_build_due()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+AS
+$$
+    SELECT TO_REGCLASS(FORMAT('hivesense_app.%I', hivesense_app.get_hnsw_index_name())) IS NULL
+       AND hivesense_app.early_index_build_wait_reason() IS NULL
+$$;
+
+-- Why an index build must not start yet, or NULL once it may: once hivemind is
+-- live (hivemind_live_wait_reason()), or earlier inside the early window
+-- (early_index_build_wait_reason()).
+CREATE OR REPLACE FUNCTION hivesense_app.index_build_wait_reason()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+DECLARE
+    __live_reason TEXT := hivesense_app.hivemind_live_wait_reason();
+    __early_reason TEXT;
+BEGIN
+    IF __live_reason IS NULL THEN
+        RETURN NULL;
+    END IF;
+    __early_reason := hivesense_app.early_index_build_wait_reason();
+    IF __early_reason IS NULL THEN
+        RETURN NULL;
+    END IF;
+    RETURN FORMAT('%s; no early build: %s', __live_reason, __early_reason);
+END;
+$$;
+
+-- application_name of the session while it runs an early build, which is how
+-- stop_early_index_build() finds it.
+CREATE OR REPLACE FUNCTION hivesense_app.early_index_build_application_name()
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+AS
+$$
+    SELECT 'hivesense_app early HNSW build'
+$$;
+
+-- Cancels a running early build once early_index_build_conflict() reports a
+-- reason (hivemind has left MASSIVE_WITHOUT_INDEXES) and returns what it did, or
+-- NULL when there was nothing to cancel. A client polls it on a connection of its
+-- own while ENSURE_INDEXES_ARE_CREATED() runs, since the build's own session is
+-- busy in its single CREATE INDEX. The cancelled procedure then waits for
+-- hivemind to be live and builds there.
+CREATE OR REPLACE FUNCTION hivesense_app.stop_early_index_build()
+RETURNS TEXT
+LANGUAGE plpgsql
+VOLATILE
+AS
+$$
+DECLARE
+    __conflict TEXT;
+    __pid INT;
+BEGIN
+    SELECT pid INTO __pid
+      FROM pg_stat_activity
+     WHERE datname = current_database()
+       AND backend_type = 'client backend'
+       AND application_name = hivesense_app.early_index_build_application_name()
+     LIMIT 1;
+    IF __pid IS NULL THEN
+        RETURN NULL;
+    END IF;
+    __conflict := hivesense_app.early_index_build_conflict();
+    IF __conflict IS NULL THEN
+        RETURN NULL;
+    END IF;
+    IF NOT pg_cancel_backend(__pid) THEN
+        RETURN NULL;
+    END IF;
+    RETURN FORMAT('cancelled the early HNSW build (pid %s): %s', __pid, __conflict);
+END;
+$$;
+
+-- Builds the HNSW index unless it exists, once index_build_wait_reason() lets
+-- it. An early build (before hivemind is live) shares the host with hivemind's
+-- massive sync and hived's replay, so it uses at most hnsw_early_build_workers
+-- parallel workers, and it runs under early_index_build_application_name() for
+-- stop_early_index_build() to cancel once hivemind leaves the early window; a
+-- cancelled early build waits for hivemind to be live and builds again. Commits
+-- between its steps, so it must be called outside an explicit transaction block
+-- (autocommit, or from a procedure itself called that way): the build then runs
+-- in a transaction of its own.
 CREATE OR REPLACE PROCEDURE ENSURE_INDEXES_ARE_CREATED()
 LANGUAGE plpgsql
 AS
@@ -432,7 +577,14 @@ DECLARE
     __wait_reason TEXT;
     __wait_started TIMESTAMPTZ;
     __last_wait_notice TIMESTAMPTZ;
+    __early BOOLEAN;
+    __early_cancelled BOOLEAN := FALSE;
+    __built BOOLEAN := FALSE;
+    __application_name TEXT := CURRENT_SETTING('application_name');
     __max_parallel_workers INT;
+    __max_parallel_maintenance_workers INT;
+    __original_maintenance_workers INT;
+    __new_maintenance_work_mem TEXT;
     __current_maintenance_work_mem TEXT;
     __original_maintenance_work_mem TEXT;
     __start_time TIMESTAMPTZ;
@@ -471,134 +623,161 @@ BEGIN
         RETURN;
     END IF;
 
-    -- Each wait step commits, so no transaction (or snapshot) outlives one poll.
     LOOP
-        __wait_reason := hivesense_app.index_build_wait_reason();
-        EXIT WHEN __wait_reason IS NULL;
-        IF __wait_started IS NULL THEN
-            __wait_started := CLOCK_TIMESTAMP();
+        -- Each wait step commits, so no transaction (or snapshot) outlives one poll.
+        __wait_started := NULL;
+        __last_wait_notice := NULL;
+        LOOP
+            __wait_reason := CASE WHEN __early_cancelled THEN hivesense_app.hivemind_live_wait_reason()
+                                  ELSE hivesense_app.index_build_wait_reason() END;
+            EXIT WHEN __wait_reason IS NULL;
+            IF __wait_started IS NULL THEN
+                __wait_started := CLOCK_TIMESTAMP();
+            END IF;
+            IF __last_wait_notice IS NULL OR CLOCK_TIMESTAMP() - __last_wait_notice >= INTERVAL '5 minutes' THEN
+                RAISE NOTICE 'Waiting to build the HNSW index (for %): %',
+                             DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started), __wait_reason;
+                __last_wait_notice := CLOCK_TIMESTAMP();
+            END IF;
+            COMMIT;
+            PERFORM PG_SLEEP(10);
+        END LOOP;
+        __early := hivesense_app.hivemind_live_wait_reason() IS NOT NULL;
+        IF __early THEN
+            RAISE NOTICE 'hivemind syncs without indexes and hivesense is within hnsw_early_build_blocks of HAF''s head block %: building the HNSW index early, after waiting %',
+                         (SELECT consistent_block FROM hafd.hive_state),
+                         COALESCE(DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started), INTERVAL '0');
+        ELSIF __wait_started IS NOT NULL THEN
+            RAISE NOTICE 'hivemind is live: building the HNSW index after waiting %',
+                         DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started);
         END IF;
-        IF __last_wait_notice IS NULL OR CLOCK_TIMESTAMP() - __last_wait_notice >= INTERVAL '5 minutes' THEN
-            RAISE NOTICE 'Waiting to build the HNSW index (for %): %',
-                         DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started), __wait_reason;
-            __last_wait_notice := CLOCK_TIMESTAMP();
+
+        -- Get table size and row count before index creation (use correct table based on configuration)
+        IF hivesense_app.use_reduced_embeddings()
+           AND hivesense_app.reduction_mode() <> 'slice' THEN
+            SELECT
+                PG_RELATION_SIZE('hivesense_app.posts_vectors_reduced') AS table_size,
+                COUNT(*) AS row_count
+            FROM hivesense_app.posts_vectors_reduced
+            INTO __table_size, __row_count;
+        ELSE
+            SELECT
+                PG_RELATION_SIZE('hivesense_app.posts_vectors') AS table_size,
+                COUNT(*) AS row_count
+            FROM hivesense_app.posts_vectors
+            INTO __table_size, __row_count;
         END IF;
+
+        -- Get current parallel workers and maintenance work mem settings
+        BEGIN
+            -- Get available worker settings
+            SELECT CURRENT_SETTING('max_parallel_workers')::INT INTO __max_parallel_workers;
+            SELECT CURRENT_SETTING('maintenance_work_mem') INTO __current_maintenance_work_mem;
+
+            -- Get current maintenance workers setting (this is what actually controls index creation)
+            SELECT COALESCE(CURRENT_SETTING('max_parallel_maintenance_workers', true)::INT, 2) INTO __original_maintenance_workers;
+
+            -- Store the original maintenance_work_mem value to restore later (the
+            -- first pass's: a pass after a cancelled early build sees ours)
+            __original_maintenance_work_mem := COALESCE(__original_maintenance_work_mem, __current_maintenance_work_mem);
+
+            -- Use minimum of 32 and max_parallel_workers for our target
+            __max_parallel_maintenance_workers := LEAST(32, __max_parallel_workers);
+            IF __early THEN
+                __max_parallel_maintenance_workers := LEAST(__max_parallel_maintenance_workers,
+                    (SELECT hnsw_early_build_workers FROM hivesense_app.hivesense_app_status LIMIT 1));
+            END IF;
+
+            __new_maintenance_work_mem := hivesense_app.index_build_maintenance_work_mem(__row_count);
+
+            -- Set maintenance_work_mem based on memory check
+            EXECUTE FORMAT('SET maintenance_work_mem TO %L', __new_maintenance_work_mem);
+
+            -- Set the appropriate parameter for controlling parallelism in index creation
+            EXECUTE format('SET max_parallel_maintenance_workers TO %s', __max_parallel_maintenance_workers);
+
+            -- Log the settings being used
+            RAISE NOTICE 'Setting maintenance_work_mem to % (was: %)', __new_maintenance_work_mem, __original_maintenance_work_mem;
+            RAISE NOTICE 'Setting max_parallel_maintenance_workers to % (was: %)%',
+                        __max_parallel_maintenance_workers, __original_maintenance_workers,
+                        CASE WHEN __early THEN ', at most hnsw_early_build_workers for an early build' ELSE '' END;
+        EXCEPTION WHEN OTHERS THEN
+            -- In case of any error, continue with default settings
+            RAISE NOTICE 'Could not set parallel workers settings: %', SQLERRM;
+        END;
+
+        -- Set work_mem higher for index creation operations
+        EXECUTE 'SET work_mem TO ''512MB''';
+
+        -- Check actual workers that will be used
+        DECLARE
+            __actual_workers INT;
+        BEGIN
+            SELECT current_setting('max_parallel_maintenance_workers')::INT INTO __actual_workers;
+            RAISE NOTICE 'Creating HNSW index for searching embeddings with % parallel workers', __actual_workers;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE NOTICE 'Creating HNSW index (could not determine worker count)';
+        END;
+
+        -- The build gets a transaction of its own (the settings above are session-level
+        -- and survive the COMMIT)
         COMMIT;
-        PERFORM PG_SLEEP(10);
-    END LOOP;
-    IF __wait_started IS NOT NULL THEN
-        RAISE NOTICE 'hivemind is live: building the HNSW index after waiting %',
-                     DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started);
-    END IF;
 
-    -- Get table size and row count before index creation (use correct table based on configuration)
-    IF hivesense_app.use_reduced_embeddings()
-       AND hivesense_app.reduction_mode() <> 'slice' THEN
-        SELECT
-            PG_RELATION_SIZE('hivesense_app.posts_vectors_reduced') AS table_size,
-            COUNT(*) AS row_count
-        FROM hivesense_app.posts_vectors_reduced
-        INTO __table_size, __row_count;
-    ELSE
-        SELECT
-            PG_RELATION_SIZE('hivesense_app.posts_vectors') AS table_size,
-            COUNT(*) AS row_count
-        FROM hivesense_app.posts_vectors
-        INTO __table_size, __row_count;
-    END IF;
-    
-    -- Get current parallel workers and maintenance work mem settings
-    DECLARE
-        __max_parallel_maintenance_workers INT;
-        __original_maintenance_workers INT;
-        __new_maintenance_work_mem TEXT;
-    BEGIN
-        -- Get available worker settings
-        SELECT CURRENT_SETTING('max_parallel_workers')::INT INTO __max_parallel_workers;
-        SELECT CURRENT_SETTING('maintenance_work_mem') INTO __current_maintenance_work_mem;
+        IF __early THEN
+            PERFORM SET_CONFIG('application_name', hivesense_app.early_index_build_application_name(), FALSE);
+        END IF;
 
-        -- Get current maintenance workers setting (this is what actually controls index creation)
-        SELECT COALESCE(CURRENT_SETTING('max_parallel_maintenance_workers', true)::INT, 2) INTO __original_maintenance_workers;
+        -- Record start time
+        __start_time := CLOCK_TIMESTAMP();
+        RAISE NOTICE 'Starting HNSW index creation at %', __start_time;
 
-        -- Store the original maintenance_work_mem value to restore later
-        __original_maintenance_work_mem := __current_maintenance_work_mem;
-
-        -- Use minimum of 32 and max_parallel_workers for our target
-        __max_parallel_maintenance_workers := LEAST(32, __max_parallel_workers);
-
-        __new_maintenance_work_mem := hivesense_app.index_build_maintenance_work_mem(__row_count);
-
-        -- Set maintenance_work_mem based on memory check
-        EXECUTE FORMAT('SET maintenance_work_mem TO %L', __new_maintenance_work_mem);
-        
-        -- Set the appropriate parameter for controlling parallelism in index creation
-        EXECUTE format('SET max_parallel_maintenance_workers TO %s', __max_parallel_maintenance_workers);
-        
-        -- Log the settings being used
-        RAISE NOTICE 'Setting maintenance_work_mem to % (was: %)', __new_maintenance_work_mem, __original_maintenance_work_mem;
-        RAISE NOTICE 'Setting max_parallel_maintenance_workers to % (was: %)', 
-                    __max_parallel_maintenance_workers, __original_maintenance_workers;
-    EXCEPTION WHEN OTHERS THEN
-        -- In case of any error, continue with default settings
-        RAISE NOTICE 'Could not set parallel workers settings: %', SQLERRM;
-    END;
-    
-    -- Set work_mem higher for index creation operations
-    EXECUTE 'SET work_mem TO ''512MB''';
-    
-    -- Check actual workers that will be used
-    DECLARE
-        __actual_workers INT;
-    BEGIN
-        SELECT current_setting('max_parallel_maintenance_workers')::INT INTO __actual_workers;
-        RAISE NOTICE 'Creating HNSW index for searching embeddings with % parallel workers', __actual_workers;
-    EXCEPTION WHEN OTHERS THEN
-        RAISE NOTICE 'Creating HNSW index (could not determine worker count)';
-    END;
-
-    -- The build gets a transaction of its own (the settings above are session-level
-    -- and survive the COMMIT)
-    COMMIT;
-
-    -- Record start time
-    __start_time := CLOCK_TIMESTAMP();
-    RAISE NOTICE 'Starting HNSW index creation at %', __start_time;
-
-    -- Try to create index with current settings, with fallback on failure
-    BEGIN
-        CALL hivesense_app.CREATE_HNSW_INDEX();
-
-        -- Success - record end time and calculate duration
-        __end_time := CLOCK_TIMESTAMP();
-        __duration := __end_time - __start_time;
-
-    EXCEPTION
-        WHEN SQLSTATE '53100' THEN  -- disk_full (includes shared memory exhaustion)
-            RAISE NOTICE 'Index creation failed with error: %', SQLERRM;
-            RAISE NOTICE 'This is likely due to insufficient shared memory. Retrying with original settings...';
-            RAISE NOTICE 'Resetting maintenance_work_mem to % (was: %)',
-                        __original_maintenance_work_mem, __new_maintenance_work_mem;
-            RAISE NOTICE 'Resetting max_parallel_maintenance_workers to % (was: %)',
-                        __original_maintenance_workers, __max_parallel_maintenance_workers;
-
-            -- Reset to original settings
-            EXECUTE FORMAT('SET maintenance_work_mem TO %L', __original_maintenance_work_mem);
+        BEGIN
+            -- Try to create index with current settings, with fallback on failure
             BEGIN
-                EXECUTE FORMAT('SET max_parallel_maintenance_workers TO %s', __original_maintenance_workers);
-            EXCEPTION WHEN OTHERS THEN
-                NULL; -- Ignore errors resetting workers
+                CALL hivesense_app.CREATE_HNSW_INDEX();
+            EXCEPTION
+                WHEN SQLSTATE '53100' THEN  -- disk_full (includes shared memory exhaustion)
+                    RAISE NOTICE 'Index creation failed with error: %', SQLERRM;
+                    RAISE NOTICE 'This is likely due to insufficient shared memory. Retrying with original settings...';
+                    RAISE NOTICE 'Resetting maintenance_work_mem to % (was: %)',
+                                __original_maintenance_work_mem, __new_maintenance_work_mem;
+                    RAISE NOTICE 'Resetting max_parallel_maintenance_workers to % (was: %)',
+                                LEAST(__original_maintenance_workers, __max_parallel_maintenance_workers),
+                                __max_parallel_maintenance_workers;
+
+                    -- Reset to original settings
+                    EXECUTE FORMAT('SET maintenance_work_mem TO %L', __original_maintenance_work_mem);
+                    BEGIN
+                        EXECUTE FORMAT('SET max_parallel_maintenance_workers TO %s',
+                                       LEAST(__original_maintenance_workers, __max_parallel_maintenance_workers));
+                    EXCEPTION WHEN OTHERS THEN
+                        NULL; -- Ignore errors resetting workers
+                    END;
+
+                    -- Retry with original settings
+                    CALL hivesense_app.CREATE_HNSW_INDEX();
+
+                    RAISE NOTICE 'Index creation succeeded with fallback settings';
             END;
-
-            -- Retry with original settings
-            CALL hivesense_app.CREATE_HNSW_INDEX();
-
-            -- Record end time for the successful retry
+            -- Inside the block: a cancel landing here rolls the build back, as a
+            -- cancel of the build itself does
+            PERFORM SET_CONFIG('application_name', __application_name, FALSE);
             __end_time := CLOCK_TIMESTAMP();
             __duration := __end_time - __start_time;
-
-            RAISE NOTICE 'Index creation succeeded with fallback settings';
-    END;
-    COMMIT;
+            __built := TRUE;
+        EXCEPTION
+            WHEN query_canceled THEN
+                IF NOT __early THEN
+                    RAISE;
+                END IF;
+                PERFORM SET_CONFIG('application_name', __application_name, FALSE);
+                RAISE NOTICE 'The early HNSW build was cancelled after %: building it once hivemind is live instead',
+                             DATE_TRUNC('second', CLOCK_TIMESTAMP() - __start_time);
+                __early_cancelled := TRUE;
+        END;
+        COMMIT;
+        EXIT WHEN __built;
+    END LOOP;
     
     -- Get the index size
     SELECT PG_RELATION_SIZE(oid) 

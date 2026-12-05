@@ -66,6 +66,8 @@ print_help () {
     echo "  --ef-floor=NUMBER                     Smallest hnsw.ef_search (and ANN candidate pool) of a search (default 60)"
     echo "  --ef-multiplier=NUMBER                hnsw.ef_search per requested result, before clamping to floor/ceiling (default 10)"
     echo "  --ef-ceiling=NUMBER                   Largest hnsw.ef_search of a search, at most 1000 (default 500)"
+    echo "  --hnsw-early-build-blocks=NUMBER      Build the HNSW index before hivemind is live once this close to HAF's head, while hivemind syncs without indexes (default 3000000, 0 = only once hivemind is live)"
+    echo "  --hnsw-early-build-workers=NUMBER     Most parallel workers an early HNSW build uses (default 8)"
     echo "  --use-reduced-embeddings=BOOL         Enable dimension reduction (true/false, yes/no, on/off, 1/0, case insensitive)"
     echo "  --reduced-dim=NUMBER                  Reduced dimension size"
     echo "  --reduction-mode=MODE                 Reduction method: 'none', 'pca', or 'slice' (matryoshka truncation)"
@@ -120,6 +122,8 @@ HNSW_EF_CONSTRUCTION=400
 EF_FLOOR=60
 EF_MULTIPLIER=10
 EF_CEILING=500
+HNSW_EARLY_BUILD_BLOCKS=3000000
+HNSW_EARLY_BUILD_WORKERS=8
 ALLOW_DEBUGGING=false
 
 while [ $# -gt 0 ]; do
@@ -235,6 +239,12 @@ while [ $# -gt 0 ]; do
     --ef-ceiling=*)
         EF_CEILING="${1#*=}"
         ;;
+    --hnsw-early-build-blocks=*)
+        HNSW_EARLY_BUILD_BLOCKS="${1#*=}"
+        ;;
+    --hnsw-early-build-workers=*)
+        HNSW_EARLY_BUILD_WORKERS="${1#*=}"
+        ;;
     --num-ctx=*)
         NUM_CTX="${1#*=}"
         ;;
@@ -271,6 +281,11 @@ done
 if ! [[ "$EF_FLOOR" =~ ^[0-9]+$ && "$EF_MULTIPLIER" =~ ^[0-9]+$ && "$EF_CEILING" =~ ^[0-9]+$ ]] \
    || (( EF_FLOOR < 1 || EF_MULTIPLIER < 1 || EF_CEILING < EF_FLOOR || EF_CEILING > 1000 )); then
     echo "ERROR: need 1 <= --ef-floor <= --ef-ceiling <= 1000 and --ef-multiplier >= 1" >&2
+    exit 1
+fi
+
+if ! [[ "$HNSW_EARLY_BUILD_BLOCKS" =~ ^[0-9]+$ && "$HNSW_EARLY_BUILD_WORKERS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --hnsw-early-build-blocks and --hnsw-early-build-workers take a whole number" >&2
     exit 1
 fi
 
@@ -343,6 +358,8 @@ psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on -c "
   SET pg_temp.EF_FLOOR TO ${EF_FLOOR};
   SET pg_temp.EF_MULTIPLIER TO ${EF_MULTIPLIER};
   SET pg_temp.EF_CEILING TO ${EF_CEILING};
+  SET pg_temp.HNSW_EARLY_BUILD_BLOCKS TO ${HNSW_EARLY_BUILD_BLOCKS};
+  SET pg_temp.HNSW_EARLY_BUILD_WORKERS TO ${HNSW_EARLY_BUILD_WORKERS};
   SET pg_temp.ALLOW_DEBUGGING   TO ${ALLOW_DEBUGGING};
   SET SEARCH_PATH TO ${HIVESENSE_SCHEMA};
 " -f "$SRCPATH/db/database_schema.sql"

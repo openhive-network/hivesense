@@ -52,7 +52,11 @@
 #                     dims, the stack's `ollama`; token threshold 200), seed
 #                     .aidev/seed_posts.sql, embed the seeded posts with
 #                     generate_embeddings_for_posts, check what posts_vectors
-#                     holds, build the HNSW index and check it exists and logged its
+#                     holds, build the HNSW index, then rebuild it early (while
+#                     hivemind's stage is MASSIVE_WITHOUT_INDEXES; an early build
+#                     cancelled by stop_early_index_build() once it is not, then
+#                     built once hivemind is live; one with capped workers), and
+#                     check it exists and logged its
 #                     memory estimate, index_build_maintenance_work_mem()'s
 #                     choice for a small graph (rolled back), then the
 #                     embedding-backed calls of
@@ -871,6 +875,136 @@ build_index_once_hivemind_finalized() (
     exit "$rc"
 )
 
+# The early HNSW build, with hivemind's finalization marker at its seed 1 so that
+# only the early window lets a build start. hivemind's stage is set where
+# hive.app_next_iteration records it (hafd.contexts.loop). With the index dropped:
+# no early build is due in MASSIVE_WITH_INDEXES, nor with hnsw_early_build_blocks
+# 0; one is in MASSIVE_WITHOUT_INDEXES. ensure_indexes_are_created() then builds
+# early, held at its CREATE INDEX by a session locking posts_vectors, under
+# early_index_build_application_name(); stop_early_index_build() leaves it alone
+# while the stage holds and cancels it once hivemind is in MASSIVE_WITH_INDEXES,
+# and the procedure logs the cancel and waits for hivemind to be live, building
+# nothing; with the lock gone and the marker moved it builds. With the index
+# dropped again it builds early at once with hnsw_early_build_workers = 1
+# parallel worker. hivemind's state and the early settings are put back
+# afterwards, pass or fail; the index is left built.
+early_index_build_checks() (
+    local head name log="$out/index_build_early.log" pid got i rc=0
+    query "drop table if exists public.hivesense_test_saved_state;
+           create table public.hivesense_test_saved_state as
+           select c.loop, c.current_block_num, h.last_completed_block_num,
+                  s.hnsw_early_build_blocks, s.hnsw_early_build_workers
+             from hafd.contexts c, hivemind_app.hive_state h, hivesense_app.hivesense_app_status s
+            where c.name = 'hivemind_app'" > /dev/null || exit 1
+    restore_state() {
+        query "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'hivesense_test_lock'" > /dev/null
+        query "update hafd.contexts c set loop = t.loop, current_block_num = t.current_block_num
+                 from public.hivesense_test_saved_state t where c.name = 'hivemind_app';
+               update hivemind_app.hive_state h set last_completed_block_num = t.last_completed_block_num
+                 from public.hivesense_test_saved_state t;
+               update hivesense_app.hivesense_app_status s set hnsw_early_build_blocks = t.hnsw_early_build_blocks,
+                                                              hnsw_early_build_workers = t.hnsw_early_build_workers
+                 from public.hivesense_test_saved_state t;
+               drop table public.hivesense_test_saved_state" > /dev/null
+    }
+    trap 'restore_state || exit 1' EXIT
+    set_stage() {
+        query "update hafd.contexts set loop.current_stage.name = '$1' where name = 'hivemind_app'" > /dev/null
+    }
+    due() {
+        query "select hivesense_app.early_index_build_due()"
+    }
+    head="$(query "select coalesce(consistent_block, 0) from hafd.hive_state")" || exit 1
+    name="$(query "select hivesense_app.get_hnsw_index_name()")" || exit 1
+    query "drop index if exists hivesense_app.$name;
+           update hivemind_app.hive_state set last_completed_block_num = 1;
+           update hivesense_app.hivesense_app_status set hnsw_early_build_blocks = 3000000, hnsw_early_build_workers = 1" > /dev/null || exit 1
+
+    set_stage MASSIVE_WITH_INDEXES || exit 1
+    got="$(due)" || exit 1
+    query "update hivesense_app.hivesense_app_status set hnsw_early_build_blocks = 0" > /dev/null || exit 1
+    set_stage MASSIVE_WITHOUT_INDEXES || exit 1
+    got="$got,$(due)" || exit 1
+    query "update hivesense_app.hivesense_app_status set hnsw_early_build_blocks = 3000000" > /dev/null || exit 1
+    got="$got,$(due)" || exit 1
+    if [ "$got" != "f,f,t" ]; then
+        echo "FAIL: early_index_build_due() in MASSIVE_WITH_INDEXES, with hnsw_early_build_blocks 0, in MASSIVE_WITHOUT_INDEXES: '$got', expected 'f,f,t'"
+        exit 1
+    fi
+    echo "ok: an early build is due only in MASSIVE_WITHOUT_INDEXES with hnsw_early_build_blocks above 0"
+
+    PGAPPNAME=hivesense_test_lock psql "$ADMIN_URL" -v ON_ERROR_STOP=on -q -c "begin" \
+        -c "lock table hivesense_app.posts_vectors in row exclusive mode" -c "select pg_sleep(300)" > /dev/null 2>&1 &
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "call hivesense_app.ensure_indexes_are_created()" > "$log" 2>&1 &
+    pid=$!
+    for i in $(seq 60); do
+        got="$(query "select wait_event_type from pg_stat_activity
+                       where application_name = hivesense_app.early_index_build_application_name()")" || exit 1
+        [ "$got" = Lock ] && break
+        sleep 0.5
+    done
+    if [ "$got" != Lock ]; then
+        cat "$log"
+        echo "FAIL: no session waited at its early CREATE INDEX under early_index_build_application_name() (wait_event_type '$got')"
+        exit 1
+    fi
+    got="$(query "select hivesense_app.stop_early_index_build()")" || exit 1
+    set_stage MASSIVE_WITH_INDEXES || exit 1
+    got="$got|$(query "select hivesense_app.stop_early_index_build()")" || exit 1
+    if ! [[ "$got" =~ ^\|cancelled\ the\ early\ HNSW\ build\ \(pid\ [0-9]+\):\ hivemind\ is\ in\ stage\ MASSIVE_WITH_INDEXES ]]; then
+        echo "FAIL: stop_early_index_build() in MASSIVE_WITHOUT_INDEXES, then in MASSIVE_WITH_INDEXES: '$got', expected nothing, then the cancel"
+        rc=1
+    fi
+    for i in $(seq 40); do
+        grep -qF "The early HNSW build was cancelled" "$log" && grep -qF "hivemind has not completed its first massive-sync finalization" "$log" && break
+        sleep 0.5
+    done
+    if ! grep -qF "The early HNSW build was cancelled" "$log"; then
+        echo "FAIL: ensure_indexes_are_created() did not log the cancel of its early build"
+        rc=1
+    elif [ "$(sed -n '/The early HNSW build was cancelled/,$p' "$log" | grep -cF 'Waiting to build the HNSW index')" = 0 ]; then
+        echo "FAIL: ensure_indexes_are_created() did not wait for hivemind after its early build was cancelled"
+        rc=1
+    elif [ "$(query "select to_regclass('hivesense_app.$name') is not null")" != f ]; then
+        echo "FAIL: the HNSW index exists after its early build was cancelled"
+        rc=1
+    else
+        echo "ok: stop_early_index_build() cancels an early build once hivemind leaves MASSIVE_WITHOUT_INDEXES, which then waits for hivemind"
+    fi
+    query "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'hivesense_test_lock';
+           update hivemind_app.hive_state set last_completed_block_num = greatest($head, 2);
+           update hafd.contexts set current_block_num = $head where name = 'hivemind_app'" > /dev/null || exit 1
+    wait "$pid" || { cat "$log"; echo "FAIL: ensure_indexes_are_created() failed after its early build was cancelled"; exit 1; }
+    cat "$log"
+    if ! grep -qF "hivemind is live: building the HNSW index after waiting" "$log" \
+       || [ "$(query "select to_regclass('hivesense_app.$name') is not null")" != t ]; then
+        echo "FAIL: ensure_indexes_are_created() did not build once hivemind was live after its early build was cancelled"
+        rc=1
+    else
+        echo "ok: after a cancelled early build, ensure_indexes_are_created() builds once hivemind is live"
+    fi
+
+    set_stage MASSIVE_WITHOUT_INDEXES || exit 1
+    query "drop index hivesense_app.$name;
+           update hivemind_app.hive_state set last_completed_block_num = 1" > /dev/null || exit 1
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "call hivesense_app.ensure_indexes_are_created()" > "$log" 2>&1 \
+        || { cat "$log"; echo "FAIL: the early ensure_indexes_are_created() failed"; exit 1; }
+    cat "$log"
+    if ! grep -qF "building the HNSW index early" "$log" || grep -qF "Waiting to build the HNSW index" "$log"; then
+        echo "FAIL: ensure_indexes_are_created() in MASSIVE_WITHOUT_INDEXES did not build early without waiting"
+        rc=1
+    elif ! grep -qF "Setting max_parallel_maintenance_workers to 1 " "$log"; then
+        echo "FAIL: the early build did not cap its parallel workers at hnsw_early_build_workers = 1"
+        rc=1
+    elif [ "$(query "select to_regclass('hivesense_app.$name') is not null")" != t ]; then
+        echo "FAIL: the HNSW index does not exist after the early build"
+        rc=1
+    else
+        echo "ok: ensure_indexes_are_created() builds early in MASSIVE_WITHOUT_INDEXES, with at most hnsw_early_build_workers workers"
+    fi
+    exit "$rc"
+)
+
 check_hnsw_index() {
     local name exists
     name="$(query "select hivesense_app.get_hnsw_index_name()")" || return 1
@@ -1198,7 +1332,7 @@ rollback;"
 }
 
 embed_search() {
-    embed_seeded_posts "$EMBEDDING_MODEL" && search_checks embed-search && deleted_post_checks && similar_refill_checks \
+    embed_seeded_posts "$EMBEDDING_MODEL" && early_index_build_checks && search_checks embed-search && deleted_post_checks && similar_refill_checks \
         && similar_votes_mode_checks && anonymous_observer_checks
 }
 
