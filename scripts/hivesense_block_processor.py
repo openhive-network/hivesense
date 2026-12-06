@@ -24,14 +24,17 @@ vectors under a fresh sync_seq, exactly like an edit.
 
 At the massive -> live transition, or earlier once
 hivesense_app.early_index_build_due() says an early build may start, the HNSW
-index build (hivesense_app.ensure_indexes_are_created) is started once, on a
-connection of its own in a background thread: the procedure waits for hivemind
-to be live (unless it builds early) and commits between its steps, neither of
-which it can do inside the driver's transaction. Meanwhile another connection
+index build (hivesense_app.ensure_indexes_are_created) is started whenever the
+index is missing and no build is in flight, on a connection of its own in a
+background thread: the procedure waits for hivemind to be live (unless it
+builds early) and commits between its steps, neither of which it can do inside
+the driver's transaction. Meanwhile another connection
 polls hivesense_app.stop_early_index_build(), which cancels an early build once
 hivemind leaves the stage it may overlap. Ranges keep being processed meanwhile
-(their inserts wait while the index is being built); a failed build is raised by
-the next range.
+(their inserts wait while the index is being built). The next range after a build
+ends logs it if it failed and decides afresh from the database, so an index
+dropped or never built is built again, at most once per INDEX_BUILD_RETRY_SECONDS
+after a failure.
 
 Configuration (model, server, api style, batch size, parallelism, request
 timeouts) comes from hivesense_app.hivesense_app_status, read once per process.
@@ -69,6 +72,7 @@ if not logging.getLogger().handlers:
 
 _CONFIG = None
 _INDEX_BUILD: Future[None] | None = None
+_INDEX_BUILD_FAILED_AT: float | None = None
 
 INITIAL_RETRY_DELAY = 5
 MAX_RETRY_DELAY = 120
@@ -85,6 +89,11 @@ EARLY_BUILD_WATCH_SECONDS = 10
 # build within this long of losing this process, which the watchdog above dies
 # with. ensure_indexes_are_created() builds early only with it set.
 BUILD_CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
+
+# How long after a failed HNSW build no new one starts
+INDEX_BUILD_RETRY_SECONDS = 300
+
+_HNSW_INDEX_MISSING = "SELECT TO_REGCLASS(FORMAT('hivesense_app.%I', hivesense_app.get_hnsw_index_name())) IS NULL"
 
 # Posts per prep slice. Preparing (SQL chunking) and embedding (HTTP) run
 # pipelined: while the workers embed slice N's chunks, the main thread runs
@@ -307,6 +316,52 @@ def _start_index_build(conn: psycopg2.extensions.connection) -> Future[None]:
         executor.shutdown(wait=False)
 
 
+def _collect_index_build() -> None:
+    """Forget a finished build, logging its error, so the next range decides afresh."""
+    global _INDEX_BUILD, _INDEX_BUILD_FAILED_AT
+    if _INDEX_BUILD is None or not _INDEX_BUILD.done():
+        return
+    try:
+        _INDEX_BUILD.result()
+    except psycopg2.Error as e:
+        log.error("HNSW index build failed (retrying in %ss if the index is still missing): %s",
+                  INDEX_BUILD_RETRY_SECONDS, e)
+        _INDEX_BUILD_FAILED_AT = time.monotonic()
+    _INDEX_BUILD = None
+
+
+def _index_build_backing_off() -> bool:
+    return (_INDEX_BUILD_FAILED_AT is not None
+            and time.monotonic() - _INDEX_BUILD_FAILED_AT < INDEX_BUILD_RETRY_SECONDS)
+
+
+def _fetch_flag(cur: psycopg2.extensions.cursor) -> bool:
+    row = cur.fetchone()
+    return row is not None and bool(row[0])
+
+
+def _decide_index_build(conn: psycopg2.extensions.connection, cur: psycopg2.extensions.cursor,
+                        stage: str, last_block: int) -> Future[None] | None:
+    """Start the missing HNSW index's build if one may start after this range."""
+    # Build the HNSW indexes at the massive -> live transition, or as soon as
+    # this range reaches HAF's synced head (covers a --stop-at-block run that
+    # ends inside the massive stage - the legacy scheduler built them on its
+    # block-limit exit); never while hived still replays. Or earlier, while
+    # hivemind syncs without indexes and hivesense is close enough to the
+    # chain's estimated head (early_index_build_due()).
+    cur.execute("SELECT hivesense_app.massive_sync_finished('hivesense_app', %s)", (last_block,))
+    if _fetch_flag(cur):
+        log.info("caught up (stage %s, block %s): ensuring HNSW indexes exist in the background "
+                 "(waits for hivemind to be live; may take a while the first time)", stage, last_block)
+        return _start_index_build(conn)
+    cur.execute("SELECT hivesense_app.early_index_build_due()")
+    if _fetch_flag(cur):
+        log.info("block %s: building the HNSW indexes early in the background, while hivemind "
+                 "syncs without indexes", last_block)
+        return _start_index_build(conn)
+    return None
+
+
 def process_blocks(conn, first_block, last_block) -> None:
     """Entry point called by haf_app_driver.py inside its transaction."""
     global _INDEX_BUILD
@@ -323,26 +378,11 @@ def process_blocks(conn, first_block, last_block) -> None:
     # massive sync tolerates redoing the range after a crash; skip the WAL flush wait
     cur.execute("SET LOCAL synchronous_commit = %s", ("off" if stage == "MASSIVE_PROCESSING" else "on",))
 
-    if _INDEX_BUILD is None:
-        # Build the HNSW indexes at the massive -> live transition, or as soon as
-        # this range reaches HAF's synced head (covers a --stop-at-block run that
-        # ends inside the massive stage - the legacy scheduler built them on its
-        # block-limit exit); never while hived still replays. Or earlier, while
-        # hivemind syncs without indexes and hivesense is close enough to the
-        # chain's estimated head (early_index_build_due()).
-        cur.execute("SELECT hivesense_app.massive_sync_finished('hivesense_app', %s)", (last_block,))
+    _collect_index_build()
+    if _INDEX_BUILD is None and not _index_build_backing_off():
+        cur.execute(_HNSW_INDEX_MISSING)
         if cur.fetchone()[0]:
-            log.info("caught up (stage %s, block %s): ensuring HNSW indexes exist in the background "
-                     "(waits for hivemind to be live; may take a while the first time)", stage, last_block)
-            _INDEX_BUILD = _start_index_build(conn)
-        else:
-            cur.execute("SELECT hivesense_app.early_index_build_due()")
-            if cur.fetchone()[0]:
-                log.info("block %s: building the HNSW indexes early in the background, while hivemind "
-                         "syncs without indexes", last_block)
-                _INDEX_BUILD = _start_index_build(conn)
-    elif _INDEX_BUILD.done():
-        _INDEX_BUILD.result()  # re-raises the build's error
+            _INDEX_BUILD = _decide_index_build(conn, cur, stage, last_block)
 
     cur.execute("SELECT hivesense_app.posts_in_range(%s, %s)", (first_block, last_block))
     post_ids = cur.fetchone()[0]

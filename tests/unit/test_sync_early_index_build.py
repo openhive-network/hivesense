@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""The syncer's early HNSW index build (scripts/sync_embeddings.py).
+"""The syncer's HNSW index build (scripts/sync_embeddings.py).
 
 start_early_index_build runs ensure_indexes_are_created in a background thread,
 on an autocommit connection of its own, while a second autocommit connection
-polls stop_early_index_build until the CALL returns. psycopg's async
-connections are stubbed: no database or network needed.
+polls stop_early_index_build until the CALL returns. IndexBuild decides after
+each batch whether to build, from the database's state. psycopg's connections
+are stubbed: no database or network needed.
 """
 import asyncio
 import os
@@ -12,6 +13,8 @@ import sys
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from concurrent.futures import Future
 from typing import Any, Self
 from unittest import mock
 
@@ -71,7 +74,7 @@ class FakeAsyncConnection:
         return self.result
 
 
-class EarlyIndexBuild(unittest.TestCase):
+class AsyncConnectionStubs(unittest.TestCase):
     def setUp(self: Self) -> None:
         self.release = threading.Event()
         self.stops: list[str] = []
@@ -89,6 +92,8 @@ class EarlyIndexBuild(unittest.TestCase):
     def of(self: Self, sql: str) -> list[FakeAsyncConnection]:
         return [c for c in self.connections if any(stmt == sql for stmt, _ in c.calls)]
 
+
+class EarlyIndexBuild(AsyncConnectionStubs):
     def test_builds_in_the_background_while_a_watcher_polls_until_the_build_ends(self: Self) -> None:
         self.stops.append(CANCELLED)
         with self.assertLogs(level="WARNING") as logs:
@@ -117,6 +122,109 @@ class EarlyIndexBuild(unittest.TestCase):
         with self.assertRaises(psycopg.errors.DiskFull):
             build.result(5)
         self.assertTrue(all(c.closed for c in self.connections))
+
+
+class SyncConnection:
+    """The syncer's main connection, answering IndexBuild's queries: whether an
+    early build is `early_due`, and the creation time of a block `block_age`
+    seconds old."""
+
+    def __init__(self: Self, early_due: bool, block_age: float) -> None:
+        self.early_due = early_due
+        self.block_age = block_age
+        self.statements: list[str] = []
+        self.result: Any = None
+
+    def cursor(self: Self) -> "SyncConnection":
+        return self
+
+    def __enter__(self: Self) -> "SyncConnection":
+        return self
+
+    def __exit__(self: Self, *exc: object) -> None:
+        pass
+
+    def execute(self: Self, sql: str, params: Any = None) -> None:
+        self.statements.append(sql)
+        if "early_index_build_due" in sql:
+            self.result = (self.early_due,)
+        elif "hafd.blocks" in sql:
+            created_at = datetime.now(timezone.utc) - timedelta(seconds=self.block_age)
+            self.result = (created_at.replace(tzinfo=None),)
+
+    def fetchone(self: Self) -> Any:
+        return self.result
+
+    def commit(self: Self) -> None:
+        pass
+
+
+class IndexBuildDecision(AsyncConnectionStubs):
+    def setUp(self: Self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch.object(s, "ensure_connection_alive", lambda conn: conn))
+        self.early_builds: list[Future[None]] = []
+        start = s.start_early_index_build
+
+        def start_recorded() -> Future[None]:
+            self.early_builds.append(start())
+            return self.early_builds[-1]
+
+        self.enterContext(mock.patch.object(s, "start_early_index_build", start_recorded))
+        self.build = s.IndexBuild()
+
+    def test_builds_an_index_dropped_after_an_early_build_completed_within_one_batch(self: Self) -> None:
+        self.release.set()
+        conn = SyncConnection(early_due=True, block_age=3600)
+        self.build.after_batch(conn, 100)
+        self.early_builds[0].result(5)
+        self.assertEqual(len(self.of(CALL)), 1)
+
+        # the operator drops the index and turns early builds off; hivemind is
+        # live and the syncer caught up, so index_build_wait_reason() is NULL
+        conn.early_due = False
+        conn.block_age = 3
+        self.build.after_batch(conn, 101)
+        self.assertEqual(len(self.of(CALL)), 2)
+        self.assertEqual(self.of(CALL)[1].calls, [(CLIENT_CHECK, True), (CALL, True)])
+        self.assertEqual(len(self.early_builds), 1)
+
+    def test_starts_an_early_build_again_once_the_last_one_ended(self: Self) -> None:
+        self.release.set()
+        conn = SyncConnection(early_due=True, block_age=3600)
+        self.build.after_batch(conn, 100)
+        self.early_builds[0].result(5)
+        self.build.after_batch(conn, 101)  # the index went missing again
+        self.early_builds[1].result(5)
+        self.assertEqual(len(self.of(CALL)), 2)
+
+    def test_starts_no_second_build_while_an_early_build_is_in_flight(self: Self) -> None:
+        conn = SyncConnection(early_due=True, block_age=3)
+        self.build.after_batch(conn, 100)
+        self.build.after_batch(conn, 101)
+        self.assertEqual(len(self.early_builds), 1)
+        self.assertEqual(sum("early_index_build_due" in sql for sql in conn.statements), 1)
+        self.assertNotIn("hafd.blocks", " ".join(conn.statements))
+        self.release.set()
+        self.early_builds[0].result(5)
+
+    def test_a_failed_early_build_is_logged_and_retried_once_the_backoff_ends(self: Self) -> None:
+        self.error = psycopg.errors.DiskFull("could not resize shared memory segment")
+        self.release.set()
+        conn = SyncConnection(early_due=True, block_age=3600)
+        self.build.after_batch(conn, 100)
+        with self.assertRaises(psycopg.errors.DiskFull):
+            self.early_builds[0].result(5)
+        with self.assertLogs(level="ERROR") as logs:
+            self.build.after_batch(conn, 101)  # the syncer goes on
+        self.assertIn("could not resize shared memory segment", logs.output[0])
+        self.assertEqual(len(self.early_builds), 1)  # no retry before the backoff ends
+
+        self.error = None
+        with mock.patch.object(s, "INDEX_BUILD_RETRY_SECONDS", 0):
+            self.build.after_batch(conn, 102)
+        self.early_builds[1].result(5)
+        self.assertEqual(len(self.early_builds), 2)
 
 
 if __name__ == "__main__":
