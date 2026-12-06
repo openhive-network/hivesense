@@ -34,6 +34,8 @@ EARLY_BUILD_WATCH_SECONDS = 10
 # build within this long of losing this process, which the watchdog dies with.
 # ensure_indexes_are_created() builds early only with it set.
 BUILD_CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
+# How long after a failed HNSW build no new one starts
+INDEX_BUILD_RETRY_SECONDS = 300
 # Smallest page the syncer shrinks to while replies arrive truncated
 MIN_PAGE_SIZE = 10
 RETRY_SLEEP = 3
@@ -72,7 +74,7 @@ def notice_processor(diag) -> None:
         if diag.message_hint:
             logging.info("  HINT: %s", diag.message_hint)
 
-def setup_notice_handler(conn):
+def setup_notice_handler(conn: psycopg.Connection[Any]) -> psycopg.Connection[Any]:
     """Attach notice processor to connection."""
     conn.add_notice_handler(notice_processor)
     return conn
@@ -88,7 +90,7 @@ def acquire_app_locks(conn) -> None:
         cur.execute("SELECT hive.acquire_app_block_processor_locks(%s)",
                     (APP_LOCK_DEPS,))
 
-def ensure_connection_alive(conn):
+def ensure_connection_alive(conn: psycopg.Connection[Any]) -> psycopg.Connection[Any]:
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT 1")
@@ -771,6 +773,76 @@ def start_early_index_build() -> Future[None]:
         executor.shutdown(wait=False)
 
 
+class IndexBuild:
+    """The syncer's HNSW index build: at most one early build in flight, and after
+    it ends, each batch decides afresh from the database whether to build."""
+
+    def __init__(self) -> None:
+        self._early: Future[None] | None = None
+        self._failed_at: float | None = None
+
+    def _collect_early_build(self) -> None:
+        if self._early is None or not self._early.done():
+            return
+        try:
+            self._early.result()
+        except psycopg.Error as e:
+            logging.error("The early HNSW build failed (retrying in %ss if the index is still missing): %s",
+                          INDEX_BUILD_RETRY_SECONDS, e)
+            self._failed_at = time.monotonic()
+        self._early = None
+
+    def _backing_off(self) -> bool:
+        return self._failed_at is not None and time.monotonic() - self._failed_at < INDEX_BUILD_RETRY_SECONDS
+
+    def after_batch(self, conn: psycopg.Connection[Any], max_block: int | None) -> psycopg.Connection[Any]:
+        """Start the HNSW index build if it is missing and may start after a batch
+        whose highest block is max_block; returns the (possibly reconnected)
+        connection."""
+        self._collect_early_build()
+        if self._early is not None or self._backing_off():
+            return conn
+
+        # Build the index early, in the background, while hivemind syncs
+        # without indexes and we are close enough to the chain's estimated head
+        with conn.cursor() as cur:
+            cur.execute("SELECT hivesense_app.early_index_build_due()")
+            early_row = cur.fetchone()
+        conn.commit()
+        if early_row is not None and early_row[0]:
+            logging.info("Building the HNSW index early in the background, while hivemind syncs without indexes")
+            self._early = start_early_index_build()
+            return conn
+
+        # Optionally create indexes if caught up (an early build in flight
+        # builds them itself)
+        if max_block is None:
+            return conn
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT created_at FROM hafd.blocks WHERE num = %s",
+                (max_block,)
+            )
+            row = cur.fetchone()
+        if row:
+            created_at = row[0].replace(tzinfo=timezone.utc)
+            age = datetime.now(timezone.utc) - created_at
+            if age.total_seconds() <= 60:
+                logging.debug(
+                    "Latest block %s is recent (%.1fs old); creating indexes",
+                    max_block, age.total_seconds()
+                )
+                # don't leave this connection's transaction open
+                # through the wait for hivemind and the build
+                conn.commit()
+                # Use async function for index creation with live notices
+                asyncio.run(create_indexes_with_live_notices(DB_DSN or ""))
+
+                # Ensure main connection is still alive after long async operation
+                conn = ensure_connection_alive(conn)
+        return conn
+
+
 def ensure_context_detached(conn) -> None:
     # Park hivesense_app's events_id at hive.unreachable_event_id() so it does
     # not pin hafd.events_queue cleanup. Called every iteration so that if
@@ -909,7 +981,7 @@ def main() -> None:
     last_seen_upstream_skips = None
     page_size = BATCH
     prefetch: _Prefetch | None = None
-    early_index_build: Future[None] | None = None
+    index_build = IndexBuild()
     while True:
         conn = ensure_connection_alive(conn)
         ensure_context_detached(conn)
@@ -1040,44 +1112,7 @@ def main() -> None:
             elapsed, ops_per_sec, batch_max_seq, last_seen_current_block_num
         )
 
-        # Build the index early, in the background, while hivemind syncs
-        # without indexes and we are close enough to the chain's estimated head
-        if early_index_build is None:
-            with conn.cursor() as cur:
-                cur.execute("SELECT hivesense_app.early_index_build_due()")
-                early_due = cur.fetchone()[0]
-            conn.commit()
-            if early_due:
-                logging.info("Building the HNSW index early in the background, while hivemind syncs without indexes")
-                early_index_build = start_early_index_build()
-        elif early_index_build.done():
-            early_index_build.result()  # re-raises the build's error
-
-        # Optionally create indexes if caught up (an early build in flight
-        # builds them itself)
-        if max_block is not None and early_index_build is None:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT created_at FROM hafd.blocks WHERE num = %s",
-                    (max_block,)
-                )
-                row = cur.fetchone()
-                if row:
-                    created_at = row[0].replace(tzinfo=timezone.utc)
-                    age = datetime.now(timezone.utc) - created_at
-                    if age.total_seconds() <= 60:
-                        logging.debug(
-                            "Latest block %s is recent (%.1fs old); creating indexes",
-                            max_block, age.total_seconds()
-                        )
-                        # don't leave this connection's transaction open
-                        # through the wait for hivemind and the build
-                        conn.commit()
-                        # Use async function for index creation with live notices
-                        asyncio.run(create_indexes_with_live_notices(DB_DSN or ""))
-
-                        # Ensure main connection is still alive after long async operation
-                        conn = ensure_connection_alive(conn)
+        conn = index_build.after_batch(conn, max_block)
 
 
 if __name__ == "__main__":

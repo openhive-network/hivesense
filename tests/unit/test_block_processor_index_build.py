@@ -32,10 +32,11 @@ CANCELLED = "cancelled the early HNSW build (pid 7): hivemind is in stage MASSIV
 class DriverCursor:
     """The driver connection's cursor: answers process_blocks' queries for a
     range with no posts, in the live stage unless the connection is caught
-    up no further than `early_due` allows."""
+    up no further than `early_due` allows, with the HNSW index as `index` has it."""
 
-    def __init__(self: Self, statements: list[str], caught_up: bool, early_due: bool) -> None:
+    def __init__(self: Self, statements: list[str], index: SimpleNamespace, caught_up: bool, early_due: bool) -> None:
         self.statements = statements
+        self.index = index
         self.caught_up = caught_up
         self.early_due = early_due
         self.result: Any = None
@@ -44,6 +45,8 @@ class DriverCursor:
         self.statements.append(sql)
         if "get_current_stage_name" in sql:
             self.result = ("live" if self.caught_up else "MASSIVE_PROCESSING",)
+        elif "get_hnsw_index_name" in sql:
+            self.result = (not self.index.exists,)
         elif "massive_sync_finished" in sql:
             self.result = (self.caught_up,)
         elif "early_index_build_due" in sql:
@@ -56,24 +59,29 @@ class DriverCursor:
 
 
 class DriverConnection:
-    def __init__(self: Self, password: str | None, caught_up: bool = True, early_due: bool = False) -> None:
+    def __init__(self: Self, password: str | None, index: SimpleNamespace,
+                 caught_up: bool = True, early_due: bool = False) -> None:
         self.statements: list[str] = []
+        self.index = index
         self.caught_up = caught_up
         self.early_due = early_due
         self.info = SimpleNamespace(dsn_parameters={"host": "haf", "user": "hivesense_owner", "dbname": "haf_block_log"},
                                     password=password)
 
     def cursor(self: Self) -> DriverCursor:
-        return DriverCursor(self.statements, self.caught_up, self.early_due)
+        return DriverCursor(self.statements, self.index, self.caught_up, self.early_due)
 
 
 class BuildConnection:
     """A connection of the build or of its watcher: records the autocommit mode
     each statement ran in. The CALL sends a server notice, and `release` holds
-    it until set; each STOP answers the next of `stops`, then None."""
+    it until set; then it fails with `error` or creates the index. Each STOP
+    answers the next of `stops`, then None."""
 
-    def __init__(self: Self, dsn: str, error: Exception | None, release: threading.Event, stops: list[str]) -> None:
+    def __init__(self: Self, dsn: str, error: Exception | None, release: threading.Event, stops: list[str],
+                 index: SimpleNamespace) -> None:
         self.dsn = dsn
+        self.index = index
         self.autocommit = False
         self.notices: Any = []
         self.calls: list[tuple[str, bool]] = []
@@ -103,6 +111,7 @@ class BuildConnection:
         self.release.wait(5)
         if self.error is not None:
             raise self.error
+        self.index.exists = True
 
     def fetchone(self: Self) -> Any:
         return self.result
@@ -122,13 +131,15 @@ class IndexBuild(unittest.TestCase):
     def setUp(self: Self) -> None:
         self.enterContext(mock.patch.object(bp, "_CONFIG", {}))
         self.enterContext(mock.patch.object(bp, "_INDEX_BUILD", None))
+        self.enterContext(mock.patch.object(bp, "_INDEX_BUILD_FAILED_AT", None))
+        self.index = SimpleNamespace(exists=False)
         self.builds: list[BuildConnection] = []
         self.release = threading.Event()
         self.error: Exception | None = None
         self.stops: list[str] = []
 
         def connect(dsn: str) -> BuildConnection:
-            conn = BuildConnection(dsn, self.error, self.release, self.stops)
+            conn = BuildConnection(dsn, self.error, self.release, self.stops, self.index)
             self.builds.append(conn)
             return conn
 
@@ -139,7 +150,7 @@ class IndexBuild(unittest.TestCase):
         return [c for c in self.builds if any(sql == CALL for sql, _ in c.calls)]
 
     def test_builds_once_on_its_own_autocommit_connection_without_holding_the_range(self: Self) -> None:
-        driver = DriverConnection("secret")
+        driver = DriverConnection("secret", self.index)
         with self.assertLogs("hivesense", "INFO") as logs:
             bp.process_blocks(driver, 1, 10)  # returns while the build is still running
             self.assertFalse(build_future().done())
@@ -159,24 +170,60 @@ class IndexBuild(unittest.TestCase):
 
     def test_connects_without_a_password_when_the_driver_has_none(self: Self) -> None:
         self.release.set()
-        bp.process_blocks(DriverConnection(None), 1, 10)
+        bp.process_blocks(DriverConnection(None, self.index), 1, 10)
         build_future().result(5)
         self.assertNotIn("password", psycopg2.extensions.parse_dsn(self.build_connections()[0].dsn))
 
-    def test_a_failed_build_fails_the_next_range(self: Self) -> None:
+    def test_a_failed_build_is_logged_and_retried_once_the_backoff_ends(self: Self) -> None:
         self.error = psycopg2.errors.DiskFull("could not resize shared memory segment")
         self.release.set()
-        driver = DriverConnection("secret")
+        driver = DriverConnection("secret", self.index)
         bp.process_blocks(driver, 1, 10)
         with self.assertRaises(psycopg2.errors.DiskFull):
             build_future().result(5)
-        with self.assertRaises(psycopg2.errors.DiskFull):
-            bp.process_blocks(driver, 11, 20)
+        with self.assertLogs("hivesense", "ERROR") as logs:
+            bp.process_blocks(driver, 11, 20)  # the range goes on
+        self.assertIn("could not resize shared memory segment", logs.output[0])
+        self.assertIsNone(bp._INDEX_BUILD)
+        bp.process_blocks(driver, 21, 30)
+        self.assertEqual(len(self.build_connections()), 1)  # no retry before the backoff ends
+
+        self.error = None
+        with mock.patch.object(bp, "INDEX_BUILD_RETRY_SECONDS", 0):
+            bp.process_blocks(driver, 31, 40)
+        build_future().result(5)
+        self.assertEqual(len(self.build_connections()), 2)
+        self.assertTrue(self.index.exists)
         self.assertTrue(all(c.closed for c in self.builds))
+
+    def test_rebuilds_an_index_dropped_after_its_build_ended(self: Self) -> None:
+        self.release.set()
+        driver = DriverConnection("secret", self.index, caught_up=False, early_due=True)
+        bp.process_blocks(driver, 1, 10)
+        build_future().result(5)
+        bp.process_blocks(driver, 11, 20)
+        self.assertEqual(len(self.build_connections()), 1)
+
+        self.index.exists = False  # dropped by the operator, who turned early builds off
+        driver.early_due = False
+        driver.caught_up = True
+        bp.process_blocks(driver, 21, 30)
+        build_future().result(5)
+        self.assertEqual(len(self.build_connections()), 2)
+        self.assertTrue(self.index.exists)
+
+    def test_starts_no_second_build_while_one_is_in_flight(self: Self) -> None:
+        driver = DriverConnection("secret", self.index)
+        bp.process_blocks(driver, 1, 10)
+        bp.process_blocks(driver, 11, 20)
+        self.release.set()
+        build_future().result(5)
+        self.assertEqual(len(self.build_connections()), 1)
+        self.assertEqual(sum("massive_sync_finished" in s for s in driver.statements), 1)
 
     def test_builds_early_once_due_before_the_massive_sync_ends(self: Self) -> None:
         self.release.set()
-        driver = DriverConnection("secret", caught_up=False)
+        driver = DriverConnection("secret", self.index, caught_up=False)
         bp.process_blocks(driver, 1, 10)
         self.assertIsNone(bp._INDEX_BUILD)
         driver.early_due = True
@@ -190,7 +237,7 @@ class IndexBuild(unittest.TestCase):
         self.enterContext(mock.patch.object(bp, "EARLY_BUILD_WATCH_SECONDS", 0.01))
         self.stops.append(CANCELLED)
         with self.assertLogs("hivesense", "INFO") as logs:
-            bp.process_blocks(DriverConnection("secret", caught_up=False, early_due=True), 1, 10)
+            bp.process_blocks(DriverConnection("secret", self.index, caught_up=False, early_due=True), 1, 10)
             deadline = time.monotonic() + 5
             while not any(CANCELLED in line for line in logs.output) and time.monotonic() < deadline:
                 time.sleep(0.01)

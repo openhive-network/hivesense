@@ -225,6 +225,9 @@ before its `CALL`: PostgreSQL (14+, on Linux) then aborts the build within 10 s 
 letting it run on into hivemind's index restore. PostgreSQL arms that check only when a top-level statement starts,
 so the procedure cannot set it for itself; it builds early only when the session had it set at the `CALL`, and
 otherwise waits for hivemind to be live.
+Once a build ends, the running block processor or syncer decides afresh from the database: an index that is missing
+again (dropped, or its build failed) is rebuilt as soon as a build may start, without a restart; a failed build is
+logged and the next one starts no sooner than 5 minutes later.
 
 Each vector stored after the build goes into the built index as a single-row insert, which costs much more than its
 share of a build. On pgvector 0.8.7 and PostgreSQL 17, with random vectors and a single backend inserting
