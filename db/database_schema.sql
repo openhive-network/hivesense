@@ -205,7 +205,7 @@ ALTER TABLE hivesense_app_status
 -- build the HNSW index before hivemind is live once this close to the chain's estimated head, while
 -- hivemind syncs without indexes (0 = never early); see README.md, Index
 ALTER TABLE hivesense_app_status
-  ADD COLUMN IF NOT EXISTS hnsw_early_build_blocks INT NOT NULL DEFAULT 3000000;
+  ADD COLUMN IF NOT EXISTS hnsw_early_build_blocks INT NOT NULL DEFAULT 20000000;
 ALTER TABLE hivesense_app_status
   ADD COLUMN IF NOT EXISTS hnsw_early_build_workers INT NOT NULL DEFAULT 8; -- most parallel workers an early HNSW build uses
 
@@ -290,7 +290,7 @@ VALUES
     0,     -- max_visible_sync_seq
     NULL,  -- syncing_embeddings
     NULL,  -- sync_uuid
-    COALESCE(current_setting('PG_TEMP.HNSW_EARLY_BUILD_BLOCKS', TRUE)::INT, 3000000),
+    COALESCE(current_setting('PG_TEMP.HNSW_EARLY_BUILD_BLOCKS', TRUE)::INT, 20000000),
     COALESCE(current_setting('PG_TEMP.HNSW_EARLY_BUILD_WORKERS', TRUE)::INT, 8)
 )
 ON CONFLICT (id)

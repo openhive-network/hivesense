@@ -246,6 +246,10 @@ install() {
         echo "FAIL: install_app.sh did not install under the app's install lock (no 'Acquired install lock for hivesense' from install_with_app_lock.py)"
         return 1
     fi
+    if [ "$#" = 0 ] && [ "$(psql "$ADMIN_URL" -Atc "select hnsw_early_build_blocks from hivesense_app.hivesense_app_status")" != 20000000 ]; then
+        echo "FAIL: an install without --hnsw-early-build-blocks did not store its default 20000000"
+        return 1
+    fi
     # What the block processor does at start-up; tests/test_sync_chains.sql
     # expects the primary chain's sync_uuid it mints.
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -Atc "select hivesense_app.init_local_sync_identity()" || return 1
