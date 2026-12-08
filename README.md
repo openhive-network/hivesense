@@ -211,7 +211,7 @@ The build is one `CREATE INDEX`, which holds an xid and a snapshot (`backend_xid
 meanwhile. It therefore never overlaps hivemind's index restore, finalization or catch-up: it starts either once
 hivemind is live, or early, while hivemind's HAF stage is `MASSIVE_WITHOUT_INDEXES` (hivemind's indexes are dropped
 and it runs no `CREATE INDEX` and no finalization) and hivesense is within `--hnsw-early-build-blocks` (default
-20,000,000, 0 = only once hivemind is live) of the chain's estimated head block (`hive.get_estimated_hive_head_block()`:
+0: early builds are off, see below) of the chain's estimated head block (`hive.get_estimated_hive_head_block()`:
 HAF's consistent block plus one block per 3 s since it was produced), not of HAF's consistent block, which during a
 replay is only just ahead of the apps (a replay of a block log that ends long before today never comes within the
 window of that estimate, so it builds no early index). hivemind leaves that stage 2,000,000 blocks from the same estimate, so
@@ -238,16 +238,22 @@ share of a build. On pgvector 0.8.7 and PostgreSQL 17, with random vectors and a
 | halfvec(128), m=16, ef_construction=200 (1M vectors) | 3,866 vectors/s (430 per process) | 178 vectors/s |
 | halfvec(128), m=32, ef_construction=400 (500k vectors) | 1,154 vectors/s (128 per process) | 40 vectors/s |
 
-That is 22-29 times the wall-clock time per vector of a parallel build. Keep `--hnsw-early-build-blocks` small enough
-that the vectors of those last blocks are inserted before hivemind goes live, and large enough that the build finishes
-before hivemind leaves `MASSIVE_WITHOUT_INDEXES`: the build only has the blocks between the two, 2,000,000 blocks
-less than `--hnsw-early-build-blocks`. On a mainnet full replay (about 18M vectors) hivemind and hivesense covered
-about 270k blocks/min near the head, and an 8-worker early build needs well over the 26 minutes a 16-worker build
-takes. A window of 3,000,000 blocks left the build 1,000,000 blocks, about 5 minutes, and it was cancelled; the
-default of 20,000,000 leaves it 18,000,000 blocks, about 65 minutes. The cost is the vectors stored after the build,
-inserted row by row: from about 92M to the head that was about 1.5M sync ops, about 40-60 minutes at 400-700 ops/s,
-which overlaps hivemind's index restore, finalization and catch-up (2 h 19 min on that replay), during which
-hivesense otherwise only waits.
+That is 22-29 times the wall-clock time per vector of a parallel build.
+
+Early builds are therefore off by default (`--hnsw-early-build-blocks` 0), and hivesense builds its index once hivemind
+is live. On a mainnet full replay (run `20261207-aidev-23664553`, about 16.9M vectors, 8 workers) a window of
+20,000,000 blocks let the early build finish, but:
+
+- the build's `CREATE INDEX` holds a lock that blocks the syncer's `COPY` into `posts_vectors`, so the syncer applied
+  nothing for the build's whole 48 minutes while hivemind went on syncing;
+- with the index in place the syncer applied 140-290 ops/s, about one seventh of its 1,100-2,900 ops/s before the
+  build, and while HAF restored its indexes and hivemind finalized, the random reads of each HNSW insert brought it
+  down to 1-5 ops/s;
+- when hivemind reached the head hivesense was 10.3M blocks behind it. Without an early build, on the same host
+  (run `20261206-aidev-546e61b4`), hivesense went live 24 min 19 s after hivemind.
+
+A longer window makes both costs larger, and a short one (3,000,000 blocks) leaves the build too little time before
+hivemind leaves `MASSIVE_WITHOUT_INDEXES`, so it is cancelled.
 
 The installer stores the value in `hivesense_app.hivesense_app_status.hnsw_early_build_blocks`, and every run of
 `install_app.sh` (install, reinstall or upgrade) sets it to `--hnsw-early-build-blocks` or the default. A stack that is
