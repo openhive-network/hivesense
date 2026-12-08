@@ -66,7 +66,7 @@ print_help () {
     echo "  --ef-floor=NUMBER                     Smallest hnsw.ef_search (and ANN candidate pool) of a search (default 60)"
     echo "  --ef-multiplier=NUMBER                hnsw.ef_search per requested result, before clamping to floor/ceiling (default 10)"
     echo "  --ef-ceiling=NUMBER                   Largest hnsw.ef_search of a search, at most 1000 (default 500)"
-    echo "  --hnsw-early-build-blocks=NUMBER      Build the HNSW index before hivemind is live once this close to the chain's estimated head block, while hivemind syncs without indexes (default 20000000, 0 = only once hivemind is live)"
+    echo "  --hnsw-early-build-blocks=NUMBER      Build the HNSW index before hivemind is live once this close to the chain's estimated head block, while hivemind syncs without indexes (default 0: early builds are off, the index is built once hivemind is live; an early build blocks the syncer while it runs and slows every later insert, so on a mainnet replay hivesense fell further behind hivemind than without it)"
     echo "  --hnsw-early-build-workers=NUMBER     Most parallel workers an early HNSW build uses (default 8)"
     echo "  --use-reduced-embeddings=BOOL         Enable dimension reduction (true/false, yes/no, on/off, 1/0, case insensitive)"
     echo "  --reduced-dim=NUMBER                  Reduced dimension size"
@@ -122,7 +122,7 @@ HNSW_EF_CONSTRUCTION=400
 EF_FLOOR=60
 EF_MULTIPLIER=10
 EF_CEILING=500
-HNSW_EARLY_BUILD_BLOCKS=20000000
+HNSW_EARLY_BUILD_BLOCKS=0
 HNSW_EARLY_BUILD_WORKERS=8
 ALLOW_DEBUGGING=false
 
