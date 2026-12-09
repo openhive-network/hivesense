@@ -22,8 +22,8 @@
 #                     hivemind installed, through install_with_app_lock.py (its log
 #                     must not carry the wrapper-not-found WARNING); then the block
 #                     processor's start-up identity (init_local_sync_identity),
-#                     tests/test_sync_chains.sql, tests/test_early_block_processing.sql
-#                     and tests/test_deleted_posts.sql; then
+#                     tests/test_sync_chains.sql, tests/test_early_block_processing.sql,
+#                     tests/test_caught_up_index_build.sql and tests/test_deleted_posts.sql; then
 #                     .aidev/endpoint_volatility_check.sql (no VOLATILE function in
 #                     hivesense_endpoints) and root() by hivesense_user, read only
 #   - events-id       CI's events_id_test (#54): seed hafd.contexts.events_id = 0
@@ -55,7 +55,10 @@
 #                     holds, build the HNSW index, then rebuild it early (while
 #                     hivemind's stage is MASSIVE_WITHOUT_INDEXES; an early build
 #                     cancelled by stop_early_index_build() once it is not, then
-#                     built once hivemind is live; one with capped workers), and
+#                     built once hivemind is live; one with capped workers),
+#                     rebuild it through the end-of-sync CALL
+#                     ensure_indexes_are_created(<block>) (waits for hivemind's
+#                     finalization, then builds not as an early build), and
 #                     check it exists and logged its
 #                     memory estimate, index_build_maintenance_work_mem()'s
 #                     choice for a small graph (rolled back), then the
@@ -255,6 +258,7 @@ install() {
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -Atc "select hivesense_app.init_local_sync_identity()" || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_sync_chains.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_early_block_processing.sql || return 1
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_caught_up_index_build.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_deleted_posts.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f .aidev/endpoint_volatility_check.sql || return 1
     # As PostgREST runs a GET: the API role, in a read-only transaction.
@@ -1114,6 +1118,61 @@ early_index_build_checks() (
     exit "$rc"
 )
 
+# The end-of-sync HNSW build's CALL, ensure_indexes_are_created(<block>), with
+# the index dropped, client_connection_check_interval set, hivesense at
+# hivemind's committed head and hivemind's context at HAF's head, but its
+# finalization marker at its seed 1: it must wait, naming why no end-of-sync
+# build may start, and build nothing; once the marker moves past 1 (the stack's
+# HAF is live, so hivemind is then live) it builds, not as an early build.
+# hivemind's marker and context block are put back afterwards, pass or fail; the
+# index is left built.
+caught_up_index_build_check() (
+    local saved head block name log="$out/index_build_caught_up.log" pid built rc=0
+    saved="$(query "select (select last_completed_block_num from hivemind_app.hive_state) || ',' || current_block_num
+                      from hafd.contexts where name = 'hivemind_app'")" || exit 1
+    head="$(query "select coalesce(consistent_block, 0) from hafd.hive_state")" || exit 1
+    restore_hivemind_state() {
+        query "update hivemind_app.hive_state set last_completed_block_num = ${saved%,*};
+               update hafd.contexts set current_block_num = ${saved#*,} where name = 'hivemind_app'" > /dev/null
+    }
+    trap 'restore_hivemind_state || exit 1' EXIT
+    name="$(query "select hivesense_app.get_hnsw_index_name()")" || exit 1
+    query "drop index if exists hivesense_app.$name;
+           update hivemind_app.hive_state set last_completed_block_num = 1;
+           update hafd.contexts set current_block_num = $head where name = 'hivemind_app'" > /dev/null || exit 1
+    block="$(query "select hivesense_app.hivemind_committed_block()")" || exit 1
+
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "set client_connection_check_interval = '10s'" \
+        -c "call hivesense_app.ensure_indexes_are_created($block)" > "$log" 2>&1 &
+    pid=$!
+    sleep 15
+    built="$(query "select to_regclass('hivesense_app.$name') is not null")" || exit 1
+    if ! grep -qF "no end-of-sync build: hivemind has not completed its first massive-sync finalization" "$log"; then
+        cat "$log"
+        echo "FAIL: with hivemind's finalization marker at 1, ensure_indexes_are_created($block) did not log why no end-of-sync build may start"
+        rc=1
+    elif [ "$built" != f ]; then
+        echo "FAIL: ensure_indexes_are_created($block) built the HNSW index before hivemind's first finalization"
+        rc=1
+    else
+        echo "ok: ensure_indexes_are_created(<block>) waits for hivemind's first finalization"
+    fi
+
+    query "update hivemind_app.hive_state set last_completed_block_num = greatest($head, 2)" > /dev/null || exit 1
+    wait "$pid" || { cat "$log"; echo "FAIL: ensure_indexes_are_created($block) failed"; exit 1; }
+    cat "$log"
+    if [ "$(query "select to_regclass('hivesense_app.$name') is not null")" != t ]; then
+        echo "FAIL: the HNSW index does not exist after ensure_indexes_are_created($block)"
+        rc=1
+    elif grep -qF "early" "$log"; then
+        echo "FAIL: ensure_indexes_are_created($block) built as an early build"
+        rc=1
+    else
+        echo "ok: ensure_indexes_are_created(<block>) builds once hivemind has finalized, not as an early build"
+    fi
+    exit "$rc"
+)
+
 check_hnsw_index() {
     local name exists
     name="$(query "select hivesense_app.get_hnsw_index_name()")" || return 1
@@ -1441,7 +1500,7 @@ rollback;"
 }
 
 embed_search() {
-    embed_seeded_posts "$EMBEDDING_MODEL" && early_index_build_checks && search_checks embed-search && deleted_post_checks && similar_refill_checks \
+    embed_seeded_posts "$EMBEDDING_MODEL" && early_index_build_checks && caught_up_index_build_check && search_checks embed-search && deleted_post_checks && similar_refill_checks \
         && similar_votes_mode_checks && anonymous_observer_checks
 }
 

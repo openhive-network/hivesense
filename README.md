@@ -208,8 +208,8 @@ the build's log names the size it needs.
 
 The build is one `CREATE INDEX`, which holds an xid and a snapshot (`backend_xid` and `backend_xmin` in
 `pg_stat_activity`, its parallel workers too) for its whole run, and so keeps vacuum from removing any row deleted
-meanwhile. It therefore never overlaps hivemind's index restore, finalization or catch-up: it starts either once
-hivemind is live, or early, while hivemind's HAF stage is `MASSIVE_WITHOUT_INDEXES` (hivemind's indexes are dropped
+meanwhile. It therefore never overlaps hivemind's index restore, finalization or catch-up: it starts once
+hivemind is live, or at the end of the massive sync (see below), or early, while hivemind's HAF stage is `MASSIVE_WITHOUT_INDEXES` (hivemind's indexes are dropped
 and it runs no `CREATE INDEX` and no finalization) and hivesense is within `--hnsw-early-build-blocks` (default
 0: early builds are off, see below) of the chain's estimated head block (`hive.get_estimated_hive_head_block()`:
 HAF's consistent block plus one block per 3 s since it was produced), not of HAF's consistent block, which during a
@@ -225,6 +225,17 @@ before its `CALL`: PostgreSQL (14+, on Linux) then aborts the build within 10 s 
 letting it run on into hivemind's index restore. PostgreSQL arms that check only when a top-level statement starts,
 so the procedure cannot set it for itself; it builds early only when the session had it set at the `CALL`, and
 otherwise waits for hivemind to be live.
+The end-of-sync build starts once hivesense has caught up with hivemind's committed head
+(`hivesense_app.hivemind_committed_block()`), hivemind has committed its first massive-sync finalization
+(`hivemind_app.hive_state.last_completed_block_num` above 1) and HAF is not live (`hive.is_instance_ready()` false),
+which on a full replay is while HAF restores its indexes: no new block reaches hivemind or hivesense until HAF is live,
+so the vectors are complete up to the block hivemind goes live from. Not before the finalization is committed: hivemind
+compacts `hive_posts` only when no older snapshot is open, and skips the compaction after waiting
+`--compaction-horizon-wait`. The decision is `hivesense_app.caught_up_index_build_wait_reason(<block>)`; the syncer
+evaluates it while it waits for hivemind's head and after each empty page, the block processor after each range, and
+both run the build in the background with `CALL hivesense_app.ensure_indexes_are_created(<block>)` and keep applying
+(their inserts wait for the build). It is not an early build: it uses every parallel worker, the early-build watchdog
+leaves it alone, and it too needs `client_connection_check_interval` set at the `CALL`.
 Once a build ends, the running block processor or syncer decides afresh from the database: an index that is missing
 again (dropped, or its build failed) is rebuilt as soon as a build may start, without a restart; a failed build is
 logged and the next one starts no sooner than 5 minutes later.

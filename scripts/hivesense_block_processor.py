@@ -23,7 +23,9 @@ Re-processing a post is idempotent - store_post_embeddings replaces its
 vectors under a fresh sync_seq, exactly like an edit.
 
 At the massive -> live transition, or earlier once
-hivesense_app.early_index_build_due() says an early build may start, the HNSW
+hivesense_app.caught_up_index_build_due() says hivesense has caught up with
+hivemind's committed head after hivemind's finalization and before HAF is live,
+or hivesense_app.early_index_build_due() says an early build may start, the HNSW
 index build (hivesense_app.ensure_indexes_are_created) is started whenever the
 index is missing and no build is in flight, on a connection of its own in a
 background thread: the procedure waits for hivemind to be live (unless it
@@ -282,7 +284,7 @@ def _stop_early_build_until(dsn: str, done: threading.Event) -> None:
         conn.close()
 
 
-def _build_indexes(dsn: str) -> None:
+def _build_indexes(dsn: str, caught_up_block: int | None) -> None:
     done = threading.Event()
     watcher = threading.Thread(target=_stop_early_build_until, args=(dsn, done),
                                name="hnsw-early-build-watch", daemon=True)
@@ -294,7 +296,10 @@ def _build_indexes(dsn: str) -> None:
             conn.notices = _NoticeLog()
             with conn.cursor() as cur:
                 cur.execute(BUILD_CLIENT_CHECK)
-                cur.execute("CALL hivesense_app.ensure_indexes_are_created()")
+                if caught_up_block is None:
+                    cur.execute("CALL hivesense_app.ensure_indexes_are_created()")
+                else:
+                    cur.execute("CALL hivesense_app.ensure_indexes_are_created(%s)", (caught_up_block,))
         finally:
             conn.close()
     finally:
@@ -303,15 +308,15 @@ def _build_indexes(dsn: str) -> None:
     log.info("HNSW indexes ensured")
 
 
-def _start_index_build(conn: psycopg2.extensions.connection) -> Future[None]:
-    """Run ensure_indexes_are_created in a background thread, on a new
-    autocommit connection with the driver connection's parameters."""
+def _start_index_build(conn: psycopg2.extensions.connection, caught_up_block: int | None = None) -> Future[None]:
+    """Run ensure_indexes_are_created(caught_up_block) in a background thread,
+    on a new autocommit connection with the driver connection's parameters."""
     params = conn.info.dsn_parameters
     if conn.info.password is not None:
         params["password"] = conn.info.password
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hnsw-build")
     try:
-        return executor.submit(_build_indexes, make_dsn(**params))
+        return executor.submit(_build_indexes, make_dsn(**params), caught_up_block)
     finally:
         executor.shutdown(wait=False)
 
@@ -346,14 +351,26 @@ def _decide_index_build(conn: psycopg2.extensions.connection, cur: psycopg2.exte
     # Build the HNSW indexes at the massive -> live transition, or as soon as
     # this range reaches HAF's synced head (covers a --stop-at-block run that
     # ends inside the massive stage - the legacy scheduler built them on its
-    # block-limit exit); never while hived still replays. Or earlier, while
-    # hivemind syncs without indexes and hivesense is close enough to the
-    # chain's estimated head (early_index_build_due()).
+    # block-limit exit); never while hived still replays. Or once this range
+    # reaches hivemind's committed head after hivemind's finalization, before
+    # HAF is live (caught_up_index_build_due()). Or earlier, while hivemind
+    # syncs without indexes and hivesense is close enough to the chain's
+    # estimated head (early_index_build_due()).
     cur.execute("SELECT hivesense_app.massive_sync_finished('hivesense_app', %s)", (last_block,))
     if _fetch_flag(cur):
         log.info("caught up (stage %s, block %s): ensuring HNSW indexes exist in the background "
                  "(waits for hivemind to be live; may take a while the first time)", stage, last_block)
         return _start_index_build(conn)
+    cur.execute("""
+        SELECT hivesense_app.caught_up_index_build_due(%s), hivesense_app.hivemind_committed_block(),
+               CASE WHEN hivesense_app.hivemind_live_wait_reason() IS NULL THEN 'hivemind is live'
+                    ELSE 'hivemind has finalized its massive sync while HAF is not live' END
+    """, (last_block,))
+    due, hivemind_head, condition = cur.fetchone()
+    if due:
+        log.info("block %s: hivesense has caught up with hivemind's committed head %s, and %s: building "
+                 "the HNSW indexes in the background", last_block, hivemind_head, condition)
+        return _start_index_build(conn, last_block)
     cur.execute("SELECT hivesense_app.early_index_build_due()")
     if _fetch_flag(cur):
         log.info("block %s: building the HNSW indexes early in the background, while hivemind "

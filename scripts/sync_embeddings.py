@@ -34,6 +34,13 @@ EARLY_BUILD_WATCH_SECONDS = 10
 # build within this long of losing this process, which the watchdog dies with.
 # ensure_indexes_are_created() builds early only with it set.
 BUILD_CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
+# Whether the end-of-sync HNSW build may start for the block a sync has
+# reached, and which of its conditions holds, for the log
+CAUGHT_UP_BUILD_DUE = """
+    SELECT hivesense_app.caught_up_index_build_due(%s),
+           CASE WHEN hivesense_app.hivemind_live_wait_reason() IS NULL THEN 'hivemind is live'
+                ELSE 'hivemind has finalized its massive sync while HAF is not live' END
+"""
 # How long after a failed HNSW build no new one starts
 INDEX_BUILD_RETRY_SECONDS = 300
 # Smallest page the syncer shrinks to while replies arrive truncated
@@ -743,9 +750,11 @@ async def stop_early_build_while_running(dsn: str) -> None:
                 logging.warning("%s", row[0])
 
 
-async def create_indexes_with_live_notices(dsn: str) -> None:
+async def create_indexes_with_live_notices(dsn: str, caught_up_block: int | None = None) -> None:
     """Run index creation in async mode with live notice output, while
-    stop_early_build_while_running() watches an early build."""
+    stop_early_build_while_running() watches an early build. With
+    caught_up_block, the block the syncer's sync has reached, it builds the
+    end-of-sync index instead of an early one."""
     watcher = asyncio.create_task(stop_early_build_while_running(dsn))
     try:
         # autocommit: the procedure commits between its steps, which it cannot do
@@ -756,51 +765,73 @@ async def create_indexes_with_live_notices(dsn: str) -> None:
 
             async with aconn.cursor() as acur:
                 await acur.execute(BUILD_CLIENT_CHECK)
-                await acur.execute("CALL hivesense_app.ensure_indexes_are_created()")
+                if caught_up_block is None:
+                    await acur.execute("CALL hivesense_app.ensure_indexes_are_created()")
+                else:
+                    await acur.execute("CALL hivesense_app.ensure_indexes_are_created(%s)", (caught_up_block,))
     finally:
         watcher.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await watcher
 
 
-def start_early_index_build() -> Future[None]:
-    """Run create_indexes_with_live_notices in a background thread: a cancelled
-    early build waits there for hivemind to be live, while the syncer applies on."""
+def start_background_index_build(caught_up_block: int | None = None) -> Future[None]:
+    """Run create_indexes_with_live_notices(caught_up_block) in a background
+    thread: a cancelled early build waits there for hivemind to be live, while
+    the syncer applies on."""
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hnsw-build")
     try:
-        return executor.submit(lambda: asyncio.run(create_indexes_with_live_notices(DB_DSN or "")))
+        return executor.submit(lambda: asyncio.run(create_indexes_with_live_notices(DB_DSN or "", caught_up_block)))
     finally:
         executor.shutdown(wait=False)
 
 
 class IndexBuild:
-    """The syncer's HNSW index build: at most one early build in flight, and after
-    it ends, each batch decides afresh from the database whether to build."""
+    """The syncer's HNSW index build: at most one background build (an early or
+    an end-of-sync one) in flight, and after it ends, each batch or wait for
+    hivemind decides afresh from the database whether to build."""
 
     def __init__(self) -> None:
-        self._early: Future[None] | None = None
+        self._background: Future[None] | None = None
         self._failed_at: float | None = None
 
-    def _collect_early_build(self) -> None:
-        if self._early is None or not self._early.done():
+    def _collect_background_build(self) -> None:
+        if self._background is None or not self._background.done():
             return
         try:
-            self._early.result()
+            self._background.result()
         except psycopg.Error as e:
-            logging.error("The early HNSW build failed (retrying in %ss if the index is still missing): %s",
+            logging.error("The background HNSW build failed (retrying in %ss if the index is still missing): %s",
                           INDEX_BUILD_RETRY_SECONDS, e)
             self._failed_at = time.monotonic()
-        self._early = None
+        self._background = None
 
     def _backing_off(self) -> bool:
         return self._failed_at is not None and time.monotonic() - self._failed_at < INDEX_BUILD_RETRY_SECONDS
+
+    def when_caught_up(self, conn: psycopg.Connection[Any], block: int, hivemind_head: int, trigger: str) -> None:
+        """Start the end-of-sync HNSW build in the background if the index is
+        missing and the syncer, whose sync has reached block, may build it
+        (caught_up_index_build_due()); trigger says how the syncer came to be
+        caught up with hivemind_head, for the log."""
+        self._collect_background_build()
+        if self._background is not None or self._backing_off():
+            return
+        with conn.cursor() as cur:
+            cur.execute(CAUGHT_UP_BUILD_DUE, (block,))
+            row = cur.fetchone()
+        conn.commit()
+        if row is not None and row[0]:
+            logging.info("Building the HNSW index in the background: hivesense has caught up with hivemind's "
+                         "committed head %s (%s), and %s", hivemind_head, trigger, row[1])
+            self._background = start_background_index_build(block)
 
     def after_batch(self, conn: psycopg.Connection[Any], max_block: int | None) -> psycopg.Connection[Any]:
         """Start the HNSW index build if it is missing and may start after a batch
         whose highest block is max_block; returns the (possibly reconnected)
         connection."""
-        self._collect_early_build()
-        if self._early is not None or self._backing_off():
+        self._collect_background_build()
+        if self._background is not None or self._backing_off():
             return conn
 
         # Build the index early, in the background, while hivemind syncs
@@ -811,10 +842,10 @@ class IndexBuild:
         conn.commit()
         if early_row is not None and early_row[0]:
             logging.info("Building the HNSW index early in the background, while hivemind syncs without indexes")
-            self._early = start_early_index_build()
+            self._background = start_background_index_build()
             return conn
 
-        # Optionally create indexes if caught up (an early build in flight
+        # Optionally create indexes if caught up (a background build in flight
         # builds them itself)
         if max_block is None:
             return conn
@@ -1029,13 +1060,15 @@ def main() -> None:
         if not ops:
             upstream_block = upstream_current_block(response.headers)
             with conn.cursor() as cur:
-                context_block = empty_page_context_block(
-                    upstream_block, hivemind_head_block(cur), last_seen_current_block_num)
+                head = hivemind_head_block(cur)
+                context_block = empty_page_context_block(upstream_block, head, last_seen_current_block_num)
                 if context_block is not None:
                     cur.execute("SELECT hive.app_set_current_block_num('hivesense_app', %s)", (context_block,))
             conn.commit()
             if context_block is not None:
                 last_seen_current_block_num = context_block
+            index_build.when_caught_up(conn, min(upstream_block, head), head,
+                                       f"the upstream, at block {upstream_block}, has no more ops")
             time.sleep(3)
             continue
 
@@ -1070,6 +1103,10 @@ def main() -> None:
                     "Waiting for hivemind head block %s (currently at %s)",
                     max_block, head
                 )
+                # the syncer can go no further until hivemind passes its head:
+                # it has caught up with hivemind
+                index_build.when_caught_up(conn, max_block, head,
+                                           f"the next batch waits for hivemind to reach block {max_block}")
                 time.sleep(1)
 
         resolved, absent, ignored_deletes = resolve_batch_posts(conn, ops, max_block)

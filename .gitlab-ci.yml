@@ -464,6 +464,8 @@ sync:
       psql -U haf_admin -v ON_ERROR_STOP=on -d haf_block_log -f - < tests/test_sync_chains.sql
     docker compose -f "${CI_PROJECT_DIR}/docker/ci/compose.yml" exec -T haf \
       psql -U haf_admin -v ON_ERROR_STOP=on -d haf_block_log -f - < tests/test_early_block_processing.sql
+    docker compose -f "${CI_PROJECT_DIR}/docker/ci/compose.yml" exec -T haf \
+      psql -U haf_admin -v ON_ERROR_STOP=on -d haf_block_log -f - < tests/test_caught_up_index_build.sql
     echo -e "\e[0Ksection_end:$(date +%s):rebase_phase\r\e[0K"
   - |
     if [ "${SEARCH_TEST_RC:-0}" -ne 0 ]; then
