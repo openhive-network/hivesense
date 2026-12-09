@@ -570,6 +570,77 @@ BEGIN
 END;
 $$;
 
+-- The block up to which hivemind's data is committed: during its massive sync
+-- hivemind's context position runs ahead of the flushed data by one batch, which
+-- hivemind_app.completed_block_num() (hivemind, haf#341) accounts for where it exists.
+CREATE OR REPLACE FUNCTION hivesense_app.hivemind_committed_block()
+RETURNS INT
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+BEGIN
+    IF TO_REGPROCEDURE('hivemind_app.completed_block_num()') IS NOT NULL THEN
+        RETURN hivemind_app.completed_block_num();
+    END IF;
+    RETURN hive.app_get_current_block_num('hivemind_app');
+END;
+$$;
+
+-- Why the end-of-sync HNSW build must not start for a hivesense that has
+-- processed every block up to _block, or NULL once it may: hivesense must have
+-- caught up with hivemind's committed head (hivemind_committed_block()), and
+-- then either hivemind is live (hivemind_live_wait_reason()), or hivemind has
+-- committed its first massive-sync finalization while HAF is not live yet. In
+-- that state no new block reaches hivemind or hivesense until HAF is live, so
+-- the vectors are complete up to the block hivemind goes live from. Not before
+-- the finalization: the build's snapshot would make hivemind skip compacting
+-- hive_posts (see hivemind_live_wait_reason()). Not with HAF live and hivemind
+-- behind it: hivemind then catches up, which the build's snapshot would slow.
+-- This build is not an early one: stop_early_index_build() leaves it alone and
+-- it uses every parallel worker.
+CREATE OR REPLACE FUNCTION hivesense_app.caught_up_index_build_wait_reason(_block INT)
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+DECLARE
+    __hivemind_head INT := hivesense_app.hivemind_committed_block();
+    __last_completed_block INT;
+BEGIN
+    IF _block < __hivemind_head THEN
+        RETURN FORMAT('hivesense is at block %s, %s blocks behind hivemind''s committed head %s',
+                      _block, __hivemind_head - _block, __hivemind_head);
+    END IF;
+    IF hivesense_app.hivemind_live_wait_reason() IS NULL THEN
+        RETURN NULL;
+    END IF;
+    __last_completed_block := (SELECT last_completed_block_num FROM hivemind_app.hive_state LIMIT 1);
+    IF COALESCE(__last_completed_block, 1) <= 1 THEN
+        RETURN FORMAT('hivemind has not completed its first massive-sync finalization (hive_state.last_completed_block_num = %s)',
+                      COALESCE(__last_completed_block::TEXT, 'no row'));
+    END IF;
+    IF hive.is_instance_ready() THEN
+        RETURN FORMAT('HAF is live and hivemind is not: %s', hivesense_app.hivemind_live_wait_reason());
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+-- Whether the HNSW index is missing and the end-of-sync build may start for a
+-- hivesense that has processed every block up to _block, which a client checks
+-- cheaply before calling ENSURE_INDEXES_ARE_CREATED(_block).
+CREATE OR REPLACE FUNCTION hivesense_app.caught_up_index_build_due(_block INT)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+AS
+$$
+    SELECT TO_REGCLASS(FORMAT('hivesense_app.%I', hivesense_app.get_hnsw_index_name())) IS NULL
+       AND hivesense_app.caught_up_index_build_wait_reason(_block) IS NULL
+$$;
+
 -- Builds the HNSW index unless it exists, once index_build_wait_reason() lets
 -- it. An early build (before hivemind is live) shares the host with hivemind's
 -- massive sync and hived's replay, so it uses at most hnsw_early_build_workers
@@ -584,7 +655,12 @@ $$;
 -- be live, as after a cancel. Commits between its steps, so it must be called outside an explicit transaction block
 -- (autocommit, or from a procedure itself called that way): the build then runs
 -- in a transaction of its own.
-CREATE OR REPLACE PROCEDURE ENSURE_INDEXES_ARE_CREATED()
+-- Given _caught_up_block, the block hivesense has processed every block up to,
+-- it builds no early index but the end-of-sync one, as soon as
+-- caught_up_index_build_wait_reason(_caught_up_block) or hivemind's being live
+-- lets it, with every parallel worker; that too only with the client check armed.
+DROP PROCEDURE IF EXISTS ENSURE_INDEXES_ARE_CREATED();
+CREATE OR REPLACE PROCEDURE ENSURE_INDEXES_ARE_CREATED(_caught_up_block INT DEFAULT NULL)
 LANGUAGE plpgsql
 AS
 $$
@@ -594,6 +670,7 @@ DECLARE
     __last_wait_notice TIMESTAMPTZ;
     __early BOOLEAN;
     __early_cancelled BOOLEAN := FALSE;
+    __caught_up_reason TEXT;
     __client_check_armed BOOLEAN := COALESCE(
         (SELECT setting::INT > 0 FROM pg_settings WHERE name = 'client_connection_check_interval'), FALSE);
     __built BOOLEAN := FALSE;
@@ -645,7 +722,20 @@ BEGIN
         __wait_started := NULL;
         __last_wait_notice := NULL;
         LOOP
-            IF __early_cancelled THEN
+            IF _caught_up_block IS NOT NULL THEN
+                __wait_reason := hivesense_app.hivemind_live_wait_reason();
+                IF __wait_reason IS NOT NULL THEN
+                    __caught_up_reason := hivesense_app.caught_up_index_build_wait_reason(_caught_up_block);
+                    IF __caught_up_reason IS NOT NULL THEN
+                        __wait_reason := FORMAT('%s; no end-of-sync build: %s', __wait_reason, __caught_up_reason);
+                    ELSIF __client_check_armed THEN
+                        __wait_reason := NULL;
+                    ELSE
+                        __wait_reason := __wait_reason || '; no end-of-sync build: client_connection_check_interval was 0 when this CALL started,'
+                                         || ' so the build would outlive a lost client';
+                    END IF;
+                END IF;
+            ELSIF __early_cancelled THEN
                 __wait_reason := hivesense_app.hivemind_live_wait_reason();
             ELSIF NOT __client_check_armed THEN
                 __wait_reason := hivesense_app.hivemind_live_wait_reason();
@@ -669,7 +759,12 @@ BEGIN
             PERFORM PG_SLEEP(10);
         END LOOP;
         __early := hivesense_app.hivemind_live_wait_reason() IS NOT NULL;
-        IF __early THEN
+        IF __early AND _caught_up_block IS NOT NULL THEN
+            __early := FALSE;
+            RAISE NOTICE 'hivesense (its sync at block %) has caught up with hivemind''s committed head %, hivemind has completed its massive-sync finalization and HAF is not live: building the HNSW index before hivemind is live, with every parallel worker, after waiting %',
+                         _caught_up_block, hivesense_app.hivemind_committed_block(),
+                         COALESCE(DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started), INTERVAL '0');
+        ELSIF __early THEN
             RAISE NOTICE 'hivemind syncs without indexes and hivesense, at block %, is within hnsw_early_build_blocks of the estimated head block % (HAF''s block %): building the HNSW index early, after waiting %',
                          hive.app_get_current_block_num('hivesense_app'), hive.get_estimated_hive_head_block(),
                          (SELECT consistent_block FROM hafd.hive_state),
