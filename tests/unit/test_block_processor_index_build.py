@@ -53,7 +53,7 @@ class DriverCursor:
         elif "massive_sync_finished" in sql:
             self.result = (self.caught_up,)
         elif "caught_up_index_build_due" in sql:
-            self.result = (self.caught_up_due, 112363114, "hivemind has finalized its massive sync while HAF is not live")
+            self.result = (self.caught_up_due, 112363114, "hivemind has left its massive sync and is finalizing it while HAF is not live")
         elif "early_index_build_due" in sql:
             self.result = (self.early_due,)
         elif "posts_in_range" in sql:
@@ -248,7 +248,7 @@ class IndexBuild(unittest.TestCase):
             bp.process_blocks(driver, 112363100, 112363114)
             build_future().result(5)
         self.assertIn("block 112363114: hivesense has caught up with hivemind's committed head 112363114, and "
-                      "hivemind has finalized its massive sync while HAF is not live: building", "\n".join(logs.output))
+                      "hivemind has left its massive sync and is finalizing it while HAF is not live: building", "\n".join(logs.output))
         build = self.build_connections()[0]
         self.assertEqual(build.calls, [(CLIENT_CHECK, True), (CALL_CAUGHT_UP, True)])
         self.assertEqual(build.params, [None, (112363114,)])

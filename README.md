@@ -226,15 +226,19 @@ letting it run on into hivemind's index restore. PostgreSQL arms that check only
 so the procedure cannot set it for itself; it builds early only when the session had it set at the `CALL`, and
 otherwise waits for hivemind to be live.
 The end-of-sync build starts once hivesense has caught up with hivemind's committed head
-(`hivesense_app.hivemind_committed_block()`), hivemind has committed its first massive-sync finalization
-(`hivemind_app.hive_state.last_completed_block_num` above 1) and HAF is not live (`hive.is_instance_ready()` false),
-which on a full replay is while HAF restores its indexes: no new block reaches hivemind or hivesense until HAF is live,
-so the vectors are complete up to the block hivemind goes live from. Not before the finalization is committed: hivemind
-compacts `hive_posts` only when no older snapshot is open, and skips the compaction after waiting
-`--compaction-horizon-wait`. The decision is `hivesense_app.caught_up_index_build_wait_reason(<block>)`; the syncer
+(`hivesense_app.hivemind_committed_block()`), hivemind has left its massive sync (its HAF stage is `live`) and HAF is
+not live (`hive.is_instance_ready()` false): on a full replay that is while hivemind finalizes its massive sync and HAF
+restores its indexes. No new block reaches hivemind or hivesense until HAF is live, so the vectors are complete up to
+the block hivemind goes live from: hivesense embeds `hive_posts`' `id`, `root_id`, `block_num_created`, `block_num` and
+`counter_deleted` and `hive_post_data`'s `title` and `body`, and hivemind's finalization (votes, children, muted flags,
+notifications, indexes) writes none of them. Not while hivemind is in a massive stage, `MASSIVE_WITH_INDEXES` included:
+hivemind still syncs there, and the build would hold up the syncer's inserts. Until hivemind's finalization is committed
+(`hivemind_app.hive_state.last_completed_block_num` above 1) the build shares the host with it and uses at most
+`--hnsw-early-build-workers` parallel workers; it ends well before hivemind compacts `hive_posts`, which hivemind does
+only when no older snapshot is open (it skips the compaction after waiting `--compaction-horizon-wait`). The decision is `hivesense_app.caught_up_index_build_wait_reason(<block>)`; the syncer
 evaluates it while it waits for hivemind's head and after each empty page, the block processor after each range, and
 both run the build in the background with `CALL hivesense_app.ensure_indexes_are_created(<block>)` and keep applying
-(their inserts wait for the build). It is not an early build: it uses every parallel worker, the early-build watchdog
+(their inserts wait for the build). It is not an early build: the early-build watchdog
 leaves it alone, and it too needs `client_connection_check_interval` set at the `CALL`.
 Once a build ends, the running block processor or syncer decides afresh from the database: an index that is missing
 again (dropped, or its build failed) is rebuilt as soon as a build may start, without a restart; a failed build is

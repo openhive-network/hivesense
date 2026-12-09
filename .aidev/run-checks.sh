@@ -1147,7 +1147,7 @@ caught_up_index_build_check() (
     pid=$!
     sleep 15
     built="$(query "select to_regclass('hivesense_app.$name') is not null")" || exit 1
-    if ! grep -qF "no end-of-sync build: hivemind has not completed its first massive-sync finalization" "$log"; then
+    if ! grep -qF "no end-of-sync build: HAF is live and hivemind is not: hivemind has not completed its first massive-sync finalization" "$log"; then
         cat "$log"
         echo "FAIL: with hivemind's finalization marker at 1, ensure_indexes_are_created($block) did not log why no end-of-sync build may start"
         rc=1
