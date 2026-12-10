@@ -226,13 +226,19 @@ letting it run on into hivemind's index restore. PostgreSQL arms that check only
 so the procedure cannot set it for itself; it builds early only when the session had it set at the `CALL`, and
 otherwise waits for hivemind to be live.
 The end-of-sync build starts once hivesense has caught up with hivemind's committed head
-(`hivesense_app.hivemind_committed_block()`), hivemind has left its massive sync (its HAF stage is `live`) and HAF is
-not live (`hive.is_instance_ready()` false): on a full replay that is while hivemind finalizes its massive sync and HAF
+(`hivesense_app.hivemind_committed_block()`) and either hivemind is live, or HAF is in its index phase and hivemind has
+every block HAF has: HAF's sync state is `LIVE` (`hive.get_sync_state()`, the replay has reached its head), the instance
+is not ready (`hive.is_instance_ready()` false, HAF restores its indexes) and hivemind's committed block is HAF's last
+block (`hive.app_get_irreversible_block()`). On a full replay that is while hivemind finalizes its massive sync and HAF
 restores its indexes. No new block reaches hivemind or hivesense until HAF is live, so the vectors are complete up to
 the block hivemind goes live from: hivesense embeds `hive_posts`' `id`, `root_id`, `block_num_created`, `block_num` and
 `counter_deleted` and `hive_post_data`'s `title` and `body`, and hivemind's finalization (votes, children, muted flags,
-notifications, indexes) writes none of them. Not while hivemind is in a massive stage, `MASSIVE_WITH_INDEXES` included:
-hivemind still syncs there, and the build would hold up the syncer's inserts. Until hivemind's finalization is committed
+notifications, indexes) writes none of them. Not while hived still replays (sync state `REINDEX`, the instance is not
+ready then either) nor with hivemind behind HAF's last block: hivemind still syncs there, and the build would hold up
+the syncer's inserts. hivemind's HAF stage cannot tell the index phase: HAF measures it against an estimated head that
+follows the wall clock while no block arrives, so it stays `MASSIVE_WITHOUT_INDEXES` until HAF is live. The build logs
+the blocks, HAF's readiness and its sync state it decided on (`hivesense_app.caught_up_index_build_condition()`).
+Until hivemind's finalization is committed
 (`hivemind_app.hive_state.last_completed_block_num` above 1) the build shares the host with it and uses at most
 `--hnsw-early-build-workers` parallel workers; it ends well before hivemind compacts `hive_posts`, which hivemind does
 only when no older snapshot is open (it skips the compaction after waiting `--compaction-horizon-wait`). The decision is `hivesense_app.caught_up_index_build_wait_reason(<block>)`; the syncer

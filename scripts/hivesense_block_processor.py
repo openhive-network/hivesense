@@ -24,8 +24,8 @@ vectors under a fresh sync_seq, exactly like an edit.
 
 At the massive -> live transition, or earlier once
 hivesense_app.caught_up_index_build_due() says hivesense has caught up with
-hivemind's committed head once hivemind has left its massive sync (it finalizes
-or has finalized) and before HAF is live,
+hivemind's committed head once hivemind has every block HAF has while HAF
+restores its indexes (hivemind finalizes or has finalized its massive sync),
 or hivesense_app.early_index_build_due() says an early build may start, the HNSW
 index build (hivesense_app.ensure_indexes_are_created) is started whenever the
 index is missing and no build is in flight, on a connection of its own in a
@@ -353,8 +353,8 @@ def _decide_index_build(conn: psycopg2.extensions.connection, cur: psycopg2.exte
     # this range reaches HAF's synced head (covers a --stop-at-block run that
     # ends inside the massive stage - the legacy scheduler built them on its
     # block-limit exit); never while hived still replays. Or once this range
-    # reaches hivemind's committed head after hivemind has left its massive
-    # sync, before HAF is live (caught_up_index_build_due()). Or earlier, while hivemind
+    # reaches hivemind's committed head once hivemind has every block HAF has
+    # while HAF restores its indexes (caught_up_index_build_due()). Or earlier, while hivemind
     # syncs without indexes and hivesense is close enough to the chain's
     # estimated head (early_index_build_due()).
     cur.execute("SELECT hivesense_app.massive_sync_finished('hivesense_app', %s)", (last_block,))
@@ -364,10 +364,7 @@ def _decide_index_build(conn: psycopg2.extensions.connection, cur: psycopg2.exte
         return _start_index_build(conn)
     cur.execute("""
         SELECT hivesense_app.caught_up_index_build_due(%s), hivesense_app.hivemind_committed_block(),
-               CASE WHEN hivesense_app.hivemind_live_wait_reason() IS NULL THEN 'hivemind is live'
-                    WHEN hivesense_app.hivemind_finalization_pending()
-                         THEN 'hivemind has left its massive sync and is finalizing it while HAF is not live'
-                    ELSE 'hivemind has finalized its massive sync while HAF is not live' END
+               hivesense_app.caught_up_index_build_condition()
     """, (last_block,))
     due, hivemind_head, condition = cur.fetchone()
     if due:

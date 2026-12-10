@@ -37,11 +37,7 @@ BUILD_CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
 # Whether the end-of-sync HNSW build may start for the block a sync has
 # reached, and which of its conditions holds, for the log
 CAUGHT_UP_BUILD_DUE = """
-    SELECT hivesense_app.caught_up_index_build_due(%s),
-           CASE WHEN hivesense_app.hivemind_live_wait_reason() IS NULL THEN 'hivemind is live'
-                WHEN hivesense_app.hivemind_finalization_pending()
-                     THEN 'hivemind has left its massive sync and is finalizing it while HAF is not live'
-                ELSE 'hivemind has finalized its massive sync while HAF is not live' END
+    SELECT hivesense_app.caught_up_index_build_due(%s), hivesense_app.caught_up_index_build_condition()
 """
 # How long after a failed HNSW build no new one starts
 INDEX_BUILD_RETRY_SECONDS = 300

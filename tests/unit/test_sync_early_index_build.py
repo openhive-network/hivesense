@@ -156,7 +156,7 @@ class SyncConnection:
         if "early_index_build_due" in sql:
             self.result = (self.early_due,)
         elif "caught_up_index_build_due" in sql:
-            self.result = (self.caught_up_due, "hivemind has left its massive sync and is finalizing it while HAF is not live")
+            self.result = (self.caught_up_due, "HAF restores its indexes and hivemind, at HAF's last block, finalizes its massive sync (hivemind's committed block 112363114, HAF's last block 112363114, HAF ready false, HAF sync state LIVE)")
         elif "hafd.blocks" in sql:
             created_at = datetime.now(timezone.utc) - timedelta(seconds=self.block_age)
             self.result = (created_at.replace(tzinfo=None),)
@@ -246,8 +246,9 @@ class CaughtUpIndexBuild(IndexBuildStubs):
         self.assertFalse(self.early_builds[0].done())  # the syncer is not held up meanwhile
         self.assertEqual(conn.params, [(112363170,)])
         self.assertIn("hivesense has caught up with hivemind's committed head 112363114 "
-                      "(the next batch waits for hivemind to reach block 112363170), and hivemind has "
-                      "left its massive sync and is finalizing it while HAF is not live", logs.output[0])
+                      "(the next batch waits for hivemind to reach block 112363170), and HAF restores its indexes "
+                      "and hivemind, at HAF's last block, finalizes its massive sync (hivemind's committed block "
+                      "112363114, HAF's last block 112363114, HAF ready false, HAF sync state LIVE)", logs.output[0])
         self.release.set()
         self.early_builds[0].result(5)
         builds = self.of(CALL_CAUGHT_UP)
