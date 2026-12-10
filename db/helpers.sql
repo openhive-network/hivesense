@@ -599,22 +599,44 @@ $$
     SELECT COALESCE((SELECT last_completed_block_num FROM hivemind_app.hive_state LIMIT 1), 1) <= 1
 $$;
 
+-- HAF's sync state (hive.get_sync_state(): REINDEX while hived replays, LIVE
+-- once the replay has reached its head), or NULL on a HAF without it.
+CREATE OR REPLACE FUNCTION hivesense_app.haf_sync_state()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+BEGIN
+    IF TO_REGPROCEDURE('hive.get_sync_state()') IS NULL THEN
+        RETURN NULL;
+    END IF;
+    RETURN hive.get_sync_state()::TEXT;
+END;
+$$;
+
 -- Why the end-of-sync HNSW build must not start for a hivesense that has
 -- processed every block up to _block, or NULL once it may: hivesense must have
 -- caught up with hivemind's committed head (hivemind_committed_block()), and
--- then either hivemind is live (hivemind_live_wait_reason()), or hivemind has
--- left its massive sync while HAF is not live yet: its context's stage is live
--- and HAF is not ready, the state in which hivemind's sync.py _prepare_live()
--- finalizes ("live: finalizing while HAF restores its indexes") and then waits
--- for HAF. No new block reaches hivemind or hivesense until HAF is live, so the
--- vectors are complete up to the block hivemind goes live from: hivesense embeds
--- hive_posts.id, root_id, block_num_created, block_num and counter_deleted and
+-- then either hivemind is live (hivemind_live_wait_reason()), or HAF is in its
+-- index phase and hivemind has every block HAF has. HAF's index phase is its
+-- sync state LIVE (the replay has reached its head) while the instance is not
+-- ready (hive.is_instance_ready(): HAF restores the indexes it dropped for the
+-- replay); no new block reaches any app until it ends. Not ready alone also
+-- holds for the whole replay, during which hivemind still syncs and often
+-- catches up with the replaying hived: the build's CREATE INDEX would then block
+-- the syncer's inserts for its whole run, and every later insert would update
+-- the index. hivemind's committed block equal to HAF's last block
+-- (hive.app_get_irreversible_block()) means it has consumed every block HAF
+-- has, so the vectors are complete up to the block hivemind goes live from,
+-- whether its finalization is pending or done: hivesense embeds hive_posts.id,
+-- root_id, block_num_created, block_num and counter_deleted and
 -- hive_post_data.title and body (posts_in_range(), prepare_post_chunks()), and
 -- the finalization (votes, children, muted flags, notifications, indexes) writes
--- none of them. Not in MASSIVE_WITH_INDEXES or MASSIVE_WITHOUT_INDEXES: hivemind
--- still syncs there, the syncer is caught up with it almost all the time, and
--- the build's CREATE INDEX would block the syncer's inserts for its whole run.
--- Not with HAF live and hivemind behind it: hivemind then catches up, which the
+-- none of them. hivemind's context stage cannot tell this window: HAF computes
+-- it against an estimated head that keeps advancing with the wall clock while
+-- no block arrives, so it stays MASSIVE_WITHOUT_INDEXES until HAF is live. Not
+-- with HAF live and hivemind behind it: hivemind then catches up, which the
 -- build's snapshot would slow. The build ends about an hour before hivemind's
 -- hive_posts compaction looks for older snapshots, so it does not make hivemind
 -- skip it. This build is not an early one: stop_early_index_build() leaves it
@@ -628,7 +650,8 @@ AS
 $$
 DECLARE
     __hivemind_head INT := hivesense_app.hivemind_committed_block();
-    __stage TEXT;
+    __haf_last_block INT;
+    __sync_state TEXT;
 BEGIN
     IF _block < __hivemind_head THEN
         RETURN FORMAT('hivesense is at block %s, %s blocks behind hivemind''s committed head %s',
@@ -640,12 +663,35 @@ BEGIN
     IF hive.is_instance_ready() THEN
         RETURN FORMAT('HAF is live and hivemind is not: %s', hivesense_app.hivemind_live_wait_reason());
     END IF;
-    __stage := hive.get_current_stage_name('hivemind_app');
-    IF __stage IS DISTINCT FROM 'live' THEN
-        RETURN FORMAT('hivemind is in stage %s, still in its massive sync', COALESCE(__stage, 'unknown'));
+    __sync_state := hivesense_app.haf_sync_state();
+    IF __sync_state IS DISTINCT FROM 'LIVE' THEN
+        RETURN FORMAT('HAF is not in its index phase: its sync state is %s, hived still replays',
+                      COALESCE(__sync_state, 'unknown'));
+    END IF;
+    __haf_last_block := hive.app_get_irreversible_block();
+    IF __hivemind_head IS DISTINCT FROM __haf_last_block THEN
+        RETURN FORMAT('hivemind''s committed block %s is not HAF''s last block %s, hivemind still syncs',
+                      __hivemind_head, COALESCE(__haf_last_block::TEXT, 'unknown'));
     END IF;
     RETURN NULL;
 END;
+$$;
+
+-- Which of caught_up_index_build_wait_reason()'s conditions holds and the
+-- values it reads, for the log of a client that starts the build.
+CREATE OR REPLACE FUNCTION hivesense_app.caught_up_index_build_condition()
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+AS
+$$
+    SELECT FORMAT('%s (hivemind''s committed block %s, HAF''s last block %s, HAF ready %s, HAF sync state %s)',
+                  CASE WHEN hivesense_app.hivemind_live_wait_reason() IS NULL THEN 'hivemind is live'
+                       WHEN hivesense_app.hivemind_finalization_pending()
+                            THEN 'HAF restores its indexes and hivemind, at HAF''s last block, finalizes its massive sync'
+                       ELSE 'HAF restores its indexes and hivemind, at HAF''s last block, has finalized its massive sync' END,
+                  hivesense_app.hivemind_committed_block(), hive.app_get_irreversible_block(),
+                  hive.is_instance_ready()::TEXT, COALESCE(hivesense_app.haf_sync_state(), 'unknown'))
 $$;
 
 -- Whether the HNSW index is missing and the end-of-sync build may start for a
@@ -786,9 +832,8 @@ BEGIN
         IF __early AND _caught_up_block IS NOT NULL THEN
             __early := FALSE;
             __capped := hivesense_app.hivemind_finalization_pending();
-            RAISE NOTICE 'hivesense (its sync at block %) has caught up with hivemind''s committed head %, hivemind has left its massive sync (%) and HAF is not live: building the HNSW index before hivemind is live, with %, after waiting %',
-                         _caught_up_block, hivesense_app.hivemind_committed_block(),
-                         CASE WHEN __capped THEN 'finalizing' ELSE 'finalized' END,
+            RAISE NOTICE 'hivesense (its sync at block %) has caught up with hivemind''s committed head, and %: building the HNSW index before hivemind is live, with %, after waiting %',
+                         _caught_up_block, hivesense_app.caught_up_index_build_condition(),
                          CASE WHEN __capped THEN 'at most hnsw_early_build_workers parallel workers while hivemind finalizes'
                               ELSE 'every parallel worker' END,
                          COALESCE(DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started), INTERVAL '0');
