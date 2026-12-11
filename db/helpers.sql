@@ -1050,8 +1050,10 @@ $$;
 -- hive_posts compaction. Once a build may start so, it sets hivesense's finalizing flag
 -- (set_index_build_finalizing()) and waits on as long as
 -- index_build_contention() names other index builds or too few free parallel
--- workers (index_build_min_workers()). It clears the flag once the build ends,
--- however it ends, and while it waits for another reason. A cancelled build
+-- workers (index_build_min_workers()). Given _caught_up_block, it sets the flag
+-- as soon as it starts waiting and holds it through every wait reason. It
+-- clears the flag once the build ends, however it ends, and, without
+-- _caught_up_block, while it waits for another reason. A cancelled build
 -- (by stop_early_index_build(), verify_index_build_workers() or an operator)
 -- is not an error: it waits again and rebuilds, after an early build cancelled
 -- for leaving the early window only once hivemind is live.
@@ -1154,15 +1156,19 @@ BEGIN
                     __wait_reason := hivesense_app.hivemind_post_sync_wait_reason();
                 END IF;
             END IF;
-            IF __wait_reason IS NULL THEN
+            IF __wait_reason IS NULL OR _caught_up_block IS NOT NULL THEN
                 -- committed before looking for running builds: hived starts no
-                -- registered CREATE INDEX CONCURRENTLY after the look
+                -- registered CREATE INDEX CONCURRENTLY after the look. An
+                -- end-of-sync build holds it through every wait, so that none
+                -- starts beside hivemind's compaction or ahead of the build.
                 PERFORM hivesense_app.set_index_build_finalizing(TRUE);
                 COMMIT;
-                __min_workers := hivesense_app.index_build_min_workers(__early);
-                __wait_reason := hivesense_app.index_build_contention(__min_workers);
             ELSE
                 PERFORM hivesense_app.set_index_build_finalizing(FALSE);
+            END IF;
+            IF __wait_reason IS NULL THEN
+                __min_workers := hivesense_app.index_build_min_workers(__early);
+                __wait_reason := hivesense_app.index_build_contention(__min_workers);
             END IF;
             EXIT WHEN __wait_reason IS NULL;
             IF __wait_started IS NULL THEN
