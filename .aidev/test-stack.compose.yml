@@ -20,8 +20,9 @@
 # `docker compose up --wait` waits for.
 #
 # Pins: HAF testnet is what find_haf_image resolves for UPSTREAM_BRANCH develop
-# (hive/haf/testnet a0a94e3d, with haf#454's app health functions and haf#474's
-# 4-argument hive.app_register and hive.app_set_health_function);
+# (hive/haf/testnet a1baea26, with haf#454's app health functions, haf#474's
+# 4-argument hive.app_register and hive.app_set_health_function, and haf#563's
+# hive.finalizing_contexts(), which lists a finalizing context attached or not);
 # hafah, reputation_tracker and hivemind are their 1.28.8-rc3 release images
 # (x-apps-release: develop has no release images of its own). Each is pinned as
 # repo:tag@sha256:<digest> (docker uses the digest; the tag is what the
@@ -50,7 +51,7 @@ x-haf-client: &haf-client
 
 services:
   haf: &haf
-    image: &haf-image registry.gitlab.syncad.com/hive/haf/testnet:pin-a0a94e3d@sha256:2c266f9e93be659aab954ee512c9e115233835586898da648100dfb88847fe05
+    image: &haf-image registry.gitlab.syncad.com/hive/haf/testnet:pin-a1baea26@sha256:019646aa11e546783d5e9c9bfde5071c43345357d9c29ba552a54f1898dfcf07
     command: ["--execute-maintenance-script=/home/hived/source/./scripts/maintenance-scripts/sleep_infinity.sh"]
     volumes:
       - tokenizer-files:/home/hived/tokenizer-files:ro

@@ -117,7 +117,7 @@ pending waits for it, since moving the source branch would cancel it.
 ## The HAF test stack (`test-stack.compose.yml`)
 
 `haf`: the HAF testnet image CI resolves for `UPSTREAM_BRANCH` `develop` (HAF commit
-`a0a94e3d`, pinned as `pin-a0a94e3d`, with the 4-argument `hive.app_register` and `hive.app_set_health_function` of haf#474 and the health-function check of haf#454), started empty with the `sleep_infinity` maintenance script. It already
+`a1baea26`, pinned as `pin-a1baea26`, with the 4-argument `hive.app_register` and `hive.app_set_health_function` of haf#474, the health-function check of haf#454, and haf#563's `hive.finalizing_contexts()`, which lists a context with `is_finalizing` set whether or not it is attached, so `tests/test_index_build_gate.sql` checks that it lists the detached `hivesense_app`), started empty with the `sleep_infinity` maintenance script. It already
 carries pgvector, plpython3u and the python `tokenizers` / `pysbd` modules hivesense's
 SQL imports. Then one-shot services install hivesense's dependencies in the order
 `docker/ci/compose.yml` does: `haf-init` (`hive.initialize_extension_data()`, what hived
