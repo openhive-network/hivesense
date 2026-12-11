@@ -211,6 +211,15 @@ ALTER TABLE hivesense_app_status
 -- fewest parallel workers an HNSW build waits to be free for, and has to launch (capped at what it requests)
 ALTER TABLE hivesense_app_status
   ADD COLUMN IF NOT EXISTS hnsw_min_build_workers INT NOT NULL DEFAULT 8;
+-- longest an HNSW build waits, after hivemind went live, for hivemind to compact hive_posts; see README.md, Index
+ALTER TABLE hivesense_app_status
+  ADD COLUMN IF NOT EXISTS hnsw_compaction_wait_minutes INT NOT NULL DEFAULT 45;
+-- when the HNSW build's wait first saw hivemind live since it last saw it not live, and whether it then gave up
+-- waiting for hivemind's hive_posts compaction (hivemind_post_sync_wait_reason())
+ALTER TABLE hivesense_app_status
+  ADD COLUMN IF NOT EXISTS hivemind_live_since TIMESTAMPTZ;
+ALTER TABLE hivesense_app_status
+  ADD COLUMN IF NOT EXISTS hivemind_compaction_wait_given_up BOOLEAN NOT NULL DEFAULT FALSE;
 
 INSERT INTO hivesense_app_status
 (
@@ -253,7 +262,8 @@ INSERT INTO hivesense_app_status
   sync_uuid,
   hnsw_early_build_blocks,
   hnsw_early_build_workers,
-  hnsw_min_build_workers
+  hnsw_min_build_workers,
+  hnsw_compaction_wait_minutes
 )
 VALUES
 (
@@ -296,7 +306,8 @@ VALUES
     NULL,  -- sync_uuid
     COALESCE(current_setting('PG_TEMP.HNSW_EARLY_BUILD_BLOCKS', TRUE)::INT, 0),
     COALESCE(current_setting('PG_TEMP.HNSW_EARLY_BUILD_WORKERS', TRUE)::INT, 8),
-    COALESCE(current_setting('PG_TEMP.HNSW_MIN_BUILD_WORKERS', TRUE)::INT, 8)
+    COALESCE(current_setting('PG_TEMP.HNSW_MIN_BUILD_WORKERS', TRUE)::INT, 8),
+    COALESCE(current_setting('PG_TEMP.HNSW_COMPACTION_WAIT_MINUTES', TRUE)::INT, 45)
 )
 ON CONFLICT (id)
 DO UPDATE SET
@@ -312,7 +323,8 @@ ef_multiplier = excluded.ef_multiplier,
 ef_ceiling = excluded.ef_ceiling,
 hnsw_early_build_blocks = excluded.hnsw_early_build_blocks,
 hnsw_early_build_workers = excluded.hnsw_early_build_workers,
-hnsw_min_build_workers = excluded.hnsw_min_build_workers;
+hnsw_min_build_workers = excluded.hnsw_min_build_workers,
+hnsw_compaction_wait_minutes = excluded.hnsw_compaction_wait_minutes;
 -- only ollama host, embedding api, batch size, request timeouts, search sizing and HNSW build settings can be
 -- overridden by subsequent install; changing llm model or number of host requires resync
 
