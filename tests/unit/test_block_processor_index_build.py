@@ -5,7 +5,8 @@ process_blocks runs inside haf_app_driver.py's transaction, where
 ensure_indexes_are_created can neither wait for hivemind nor commit between its
 steps: it must run on a connection of its own, in autocommit mode, without
 holding up the range, while another connection watches an early build with
-stop_early_index_build. psycopg2.connect and the driver's connection are
+stop_early_index_build and counts each build's launched workers with
+verify_index_build_workers. psycopg2.connect and the driver's connection are
 stubbed. No database needed.
 """
 import os
@@ -28,6 +29,11 @@ CALL_CAUGHT_UP = "CALL hivesense_app.ensure_indexes_are_created(%s)"
 CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
 STOP = "SELECT hivesense_app.stop_early_index_build()"
 CANCELLED = "cancelled the early HNSW build (pid 7): hivemind is in stage MASSIVE_WITH_INDEXES, not MASSIVE_WITHOUT_INDEXES"
+BUILDING = "SELECT pid, started FROM hivesense_app.building_index_build()"
+VERIFY = "SELECT cancelled, message FROM hivesense_app.verify_index_build_workers(%s)"
+SHORT = ("Cancelled the HNSW build (pid 7): it launched 0 parallel workers, fewer than the 8 it needs "
+         "(hnsw_min_build_workers); it builds again once enough are free")
+CLEAR_FINALIZING = "SELECT hivesense_app.set_index_build_finalizing(FALSE)"
 
 
 class DriverCursor:
@@ -82,10 +88,11 @@ class BuildConnection:
     """A connection of the build or of its watcher: records the autocommit mode
     each statement ran in. The CALL sends a server notice, and `release` holds
     it until set; then it fails with `error` or creates the index. Each STOP
-    answers the next of `stops`, then None."""
+    answers the next of `stops`, then None; BUILDING answers `building` (a
+    build's pid and start, or None), VERIFY the next of `verdicts`."""
 
     def __init__(self: Self, dsn: str, error: Exception | None, release: threading.Event, stops: list[str],
-                 index: SimpleNamespace) -> None:
+                 index: SimpleNamespace, building: list[Any], verdicts: list[tuple[bool, str]]) -> None:
         self.dsn = dsn
         self.index = index
         self.autocommit = False
@@ -96,6 +103,8 @@ class BuildConnection:
         self.error = error
         self.release = release
         self.stops = stops
+        self.building = building
+        self.verdicts = verdicts
         self.result: Any = None
 
     def cursor(self: Self) -> "BuildConnection":
@@ -112,6 +121,12 @@ class BuildConnection:
         self.params.append(params)
         if sql == STOP:
             self.result = (self.stops.pop(0) if self.stops else None,)
+            return
+        if sql == BUILDING:
+            self.result = self.building[0]
+            return
+        if sql == VERIFY:
+            self.result = self.verdicts.pop(0)
             return
         if sql not in (CALL, CALL_CAUGHT_UP):
             return
@@ -140,14 +155,18 @@ class IndexBuild(unittest.TestCase):
         self.enterContext(mock.patch.object(bp, "_CONFIG", {}))
         self.enterContext(mock.patch.object(bp, "_INDEX_BUILD", None))
         self.enterContext(mock.patch.object(bp, "_INDEX_BUILD_FAILED_AT", None))
+        self.enterContext(mock.patch.object(bp, "_FINALIZING_CLEARED", False))
         self.index = SimpleNamespace(exists=False)
         self.builds: list[BuildConnection] = []
         self.release = threading.Event()
         self.error: Exception | None = None
         self.stops: list[str] = []
+        self.building: list[Any] = [None]
+        self.verdicts: list[tuple[bool, str]] = []
 
         def connect(dsn: str) -> BuildConnection:
-            conn = BuildConnection(dsn, self.error, self.release, self.stops, self.index)
+            conn = BuildConnection(dsn, self.error, self.release, self.stops, self.index, self.building,
+                                   self.verdicts)
             self.builds.append(conn)
             return conn
 
@@ -276,8 +295,32 @@ class IndexBuild(unittest.TestCase):
         watchers = [c for c in self.builds if c not in self.build_connections()]
         self.assertEqual(len(watchers), 1)
         self.assertTrue(watchers[0].calls)
-        self.assertEqual(set(watchers[0].calls), {(STOP, True)})
+        self.assertEqual(set(watchers[0].calls), {(STOP, True), (BUILDING, True)})
         self.assertTrue(all(c.closed for c in self.builds))
+
+    def test_cancels_a_build_short_of_workers_once_after_the_check_delay(self: Self) -> None:
+        self.enterContext(mock.patch.object(bp, "EARLY_BUILD_WATCH_SECONDS", 0.01))
+        self.enterContext(mock.patch.object(bp, "WORKER_CHECK_SECONDS", 0.05))
+        self.building[0] = (7, "2026-12-10 22:29:42+00")
+        self.verdicts.append((True, SHORT))
+        with self.assertLogs("hivesense", "INFO") as logs:
+            bp.process_blocks(DriverConnection("secret", self.index, caught_up_due=True, caught_up=False), 1, 10)
+            deadline = time.monotonic() + 5
+            while not any(SHORT in line for line in logs.output) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.15)  # the same build is not checked again
+            self.release.set()
+            build_future().result(5)
+        self.assertIn(f"WARNING:hivesense:{SHORT}", logs.output)
+        watchers = [c for c in self.builds if c not in self.build_connections()]
+        self.assertEqual([p for (sql, _), p in zip(watchers[0].calls, watchers[0].params) if sql == VERIFY], [(7,)])
+
+    def test_the_first_range_of_a_process_clears_the_finalizing_flag(self: Self) -> None:
+        self.index.exists = True
+        driver = DriverConnection("secret", self.index)
+        bp.process_blocks(driver, 1, 10)
+        bp.process_blocks(driver, 11, 20)
+        self.assertEqual(driver.statements.count(CLEAR_FINALIZING), 1)
 
 
 if __name__ == "__main__":

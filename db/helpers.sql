@@ -40,6 +40,44 @@ $$;
 -- Grant execute permission to hivesense_owner while still running as haf_admin
 GRANT EXECUTE ON FUNCTION hivesense_app.get_shm_size_gb() TO hivesense_owner;
 
+-- The index builds the cluster's other sessions run: pg_stat_progress_create_index's
+-- command and the relation (in another database, that database and the oid).
+-- SECURITY DEFINER (created as haf_admin before SET ROLE) because hivesense_owner
+-- sees neither for another role's session.
+CREATE OR REPLACE FUNCTION hivesense_app.other_index_builds()
+RETURNS TABLE (command TEXT, relation TEXT)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT p.command,
+           CASE WHEN p.datname = current_database() THEN p.relid::REGCLASS::TEXT
+                ELSE FORMAT('%s (database %s)', p.relid, p.datname) END
+      FROM pg_stat_progress_create_index AS p
+     WHERE p.pid <> pg_backend_pid()
+$$;
+
+GRANT EXECUTE ON FUNCTION hivesense_app.other_index_builds() TO hivesense_owner;
+
+-- The parallel workers running on the cluster, of the leader _leader_pid or, when
+-- NULL, of every session. SECURITY DEFINER for the same reason as
+-- other_index_builds().
+CREATE OR REPLACE FUNCTION hivesense_app.running_parallel_workers(_leader_pid INT DEFAULT NULL)
+RETURNS INT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT COUNT(*)::INT
+      FROM pg_stat_activity
+     WHERE backend_type = 'parallel worker'
+       AND (_leader_pid IS NULL OR leader_pid = _leader_pid)
+$$;
+
+GRANT EXECUTE ON FUNCTION hivesense_app.running_parallel_workers(INT) TO hivesense_owner;
+
 SET ROLE hivesense_owner;
 
 CREATE OR REPLACE FUNCTION CONTINUEPROCESSING()
@@ -524,7 +562,8 @@ END;
 $$;
 
 -- application_name of the session while it runs an early build, which is how
--- stop_early_index_build() finds it.
+-- stop_early_index_build() finds it. A build retrying with its fallback
+-- settings (ENSURE_INDEXES_ARE_CREATED()) runs under it with a suffix.
 CREATE OR REPLACE FUNCTION hivesense_app.early_index_build_application_name()
 RETURNS TEXT
 LANGUAGE sql
@@ -532,6 +571,16 @@ IMMUTABLE
 AS
 $$
     SELECT 'hivesense_app early HNSW build'
+$$;
+
+-- application_name of the session while it runs a build that is not early.
+CREATE OR REPLACE FUNCTION hivesense_app.index_build_application_name()
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+AS
+$$
+    SELECT 'hivesense_app HNSW build'
 $$;
 
 -- Cancels a running early build once early_index_build_conflict() reports a
@@ -554,7 +603,7 @@ BEGIN
       FROM pg_stat_activity
      WHERE datname = current_database()
        AND backend_type = 'client backend'
-       AND application_name = hivesense_app.early_index_build_application_name()
+       AND STARTS_WITH(application_name, hivesense_app.early_index_build_application_name())
      LIMIT 1;
     IF __pid IS NULL THEN
         RETURN NULL;
@@ -707,6 +756,178 @@ $$
        AND hivesense_app.caught_up_index_build_wait_reason(_block) IS NULL
 $$;
 
+-- hivesense_app's finalizing flag in HAF (hive.app_set_finalizing()): while it
+-- is set, hived starts no CREATE INDEX CONCURRENTLY of an index registered with
+-- hive.register_index_dependency (for up to its psql-index-build-max-deferral),
+-- so none starts under the HNSW build. hivesense's context has no loop stage, so
+-- hive.finalizing_contexts() lists it only through this flag. Writes only a
+-- change; does nothing on a HAF without the flag.
+CREATE OR REPLACE FUNCTION hivesense_app.set_index_build_finalizing(_finalizing BOOLEAN)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+AS
+$$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'hive' AND p.proname = 'app_set_finalizing'
+    ) THEN
+        RETURN;
+    END IF;
+    IF (SELECT is_finalizing FROM hafd.contexts WHERE name = 'hivesense_app') IS DISTINCT FROM _finalizing THEN
+        PERFORM hive.app_set_finalizing('{hivesense_app}', _finalizing);
+    END IF;
+END;
+$$;
+
+-- The table the HNSW index is built on (CREATE_HNSW_INDEX()).
+CREATE OR REPLACE FUNCTION hivesense_app.hnsw_index_table()
+RETURNS REGCLASS
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+BEGIN
+    IF hivesense_app.use_reduced_embeddings() AND hivesense_app.reduction_mode() <> 'slice' THEN
+        RETURN 'hivesense_app.posts_vectors_reduced'::REGCLASS;
+    END IF;
+    RETURN 'hivesense_app.posts_vectors'::REGCLASS;
+END;
+$$;
+
+-- The parallel workers an HNSW build requests (the max_parallel_maintenance_workers
+-- ENSURE_INDEXES_ARE_CREATED() sets): max_parallel_workers up to 32, and at most
+-- hnsw_early_build_workers when _capped.
+CREATE OR REPLACE FUNCTION hivesense_app.index_build_workers(_capped BOOLEAN)
+RETURNS INT
+LANGUAGE sql
+STABLE
+AS
+$$
+    SELECT LEAST(32, CURRENT_SETTING('max_parallel_workers')::INT,
+                 CASE WHEN _capped THEN s.hnsw_early_build_workers END)
+      FROM hivesense_app.hivesense_app_status AS s
+     LIMIT 1
+$$;
+
+-- The fewest parallel workers an HNSW build must find free before it starts and
+-- must launch once it runs: hnsw_min_build_workers, capped at what the build
+-- requests (index_build_workers()), so that a smaller pool or a lower
+-- hnsw_early_build_workers does not hold it back for good; 0 for a table below
+-- min_parallel_table_scan_size, which pgvector builds without workers
+-- (PostgreSQL's plan_create_index_workers() plans none for it).
+CREATE OR REPLACE FUNCTION hivesense_app.index_build_min_workers(_capped BOOLEAN)
+RETURNS INT
+LANGUAGE sql
+STABLE
+AS
+$$
+    SELECT CASE WHEN PG_RELATION_SIZE(hivesense_app.hnsw_index_table())
+                     < PG_SIZE_BYTES(CURRENT_SETTING('min_parallel_table_scan_size')) THEN 0
+                ELSE GREATEST(LEAST(s.hnsw_min_build_workers, hivesense_app.index_build_workers(_capped)), 0) END
+      FROM hivesense_app.hivesense_app_status AS s
+     LIMIT 1
+$$;
+
+-- Why the HNSW build must not start on this host yet, or NULL once it may: not
+-- while another session runs a plain CREATE INDEX or REINDEX (HAF restoring its
+-- indexes, an application's finalization: together they take the parallel
+-- workers and the memory the graph needs), nor while one runs a CREATE INDEX
+-- CONCURRENTLY (the build's snapshot would hold it at its wait phases for the
+-- whole build; while hivesense is finalizing, set_index_build_finalizing(),
+-- hived starts no new one of a registered index, so this waits for at most the
+-- ones already running), nor while fewer than _min_workers parallel workers
+-- are free (max_parallel_workers less those running): PostgreSQL allots a
+-- build its workers only at its launch.
+CREATE OR REPLACE FUNCTION hivesense_app.index_build_contention(_min_workers INT)
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+DECLARE
+    __reasons TEXT[] := '{}';
+    __builds RECORD;
+    __max_workers INT := CURRENT_SETTING('max_parallel_workers')::INT;
+    __free_workers INT := __max_workers - hivesense_app.running_parallel_workers();
+BEGIN
+    FOR __builds IN
+        SELECT COALESCE(b.command LIKE '%CONCURRENTLY', FALSE) AS concurrent, COUNT(*) AS builds,
+               STRING_AGG(DISTINCT b.relation, ', ') AS relations
+          FROM hivesense_app.other_index_builds() AS b
+         GROUP BY 1
+         ORDER BY 1
+    LOOP
+        __reasons := __reasons || FORMAT(CASE WHEN __builds.concurrent THEN '%s CREATE INDEX CONCURRENTLY running (%s)'
+                                              ELSE '%s other index builds running (%s)' END,
+                                         __builds.builds, __builds.relations);
+    END LOOP;
+    IF __free_workers < _min_workers THEN
+        __reasons := __reasons || FORMAT('%s of %s parallel workers free (need %s)',
+                                         GREATEST(__free_workers, 0), __max_workers, _min_workers);
+    END IF;
+    RETURN NULLIF(ARRAY_TO_STRING(__reasons, '; '), '');
+END;
+$$;
+
+-- hivesense's running HNSW build once its CREATE INDEX builds (past its lock
+-- wait): its pid, and when its transaction started, which tells a rebuild by the
+-- same session apart. No row otherwise, nor for a build retrying with its
+-- fallback settings, which run with fewer workers on purpose.
+CREATE OR REPLACE FUNCTION hivesense_app.building_index_build()
+RETURNS TABLE (pid INT, started TIMESTAMPTZ)
+LANGUAGE sql
+STABLE
+AS
+$$
+    SELECT a.pid, a.xact_start
+      FROM pg_stat_activity AS a
+      JOIN pg_stat_progress_create_index AS p ON p.pid = a.pid
+     WHERE a.datname = current_database()
+       AND a.backend_type = 'client backend'
+       AND a.application_name IN (hivesense_app.early_index_build_application_name(),
+                                  hivesense_app.index_build_application_name())
+       AND p.phase LIKE 'building index%'
+     LIMIT 1
+$$;
+
+-- Counts the parallel workers the HNSW build of session _pid
+-- (building_index_build()) launched and cancels the build when that is fewer
+-- than index_build_min_workers(): PostgreSQL allots workers only at launch, so
+-- a build short of them stays so for its whole run. ENSURE_INDEXES_ARE_CREATED()
+-- then waits until enough are free and builds again. Returns whether it
+-- cancelled and what it found, or no message once the build is over.
+CREATE OR REPLACE FUNCTION hivesense_app.verify_index_build_workers(_pid INT, OUT cancelled BOOLEAN, OUT message TEXT)
+LANGUAGE plpgsql
+VOLATILE
+AS
+$$
+DECLARE
+    __launched INT := hivesense_app.running_parallel_workers(_pid);
+    __early BOOLEAN := (SELECT a.application_name = hivesense_app.early_index_build_application_name()
+                          FROM pg_stat_activity AS a WHERE a.pid = _pid);
+    __needed INT;
+BEGIN
+    cancelled := FALSE;
+    IF NOT EXISTS (SELECT 1 FROM hivesense_app.building_index_build() AS b WHERE b.pid = _pid) THEN
+        RETURN;
+    END IF;
+    __needed := hivesense_app.index_build_min_workers(
+        COALESCE(__early, FALSE)
+        OR (hivesense_app.hivemind_live_wait_reason() IS NOT NULL AND hivesense_app.hivemind_finalization_pending()));
+    IF __launched >= __needed THEN
+        message := FORMAT('The HNSW build (pid %s) launched %s parallel workers (at least %s needed)',
+                          _pid, __launched, __needed);
+        RETURN;
+    END IF;
+    cancelled := pg_cancel_backend(_pid);
+    message := FORMAT('%s the HNSW build (pid %s): it launched %s parallel workers, fewer than the %s it needs '
+                      '(hnsw_min_build_workers); it builds again once enough are free',
+                      CASE WHEN cancelled THEN 'Cancelled' ELSE 'Could not cancel' END, _pid, __launched, __needed);
+END;
+$$;
+
 -- Builds the HNSW index unless it exists, once index_build_wait_reason() lets
 -- it. An early build (before hivemind is live) shares the host with hivemind's
 -- massive sync and hived's replay, so it uses at most hnsw_early_build_workers
@@ -727,6 +948,14 @@ $$;
 -- lets it, with every parallel worker once hivemind's finalization is committed
 -- and at most hnsw_early_build_workers before; that too only with the client
 -- check armed.
+-- Once a build may start so, it sets hivesense's finalizing flag
+-- (set_index_build_finalizing()) and waits on as long as
+-- index_build_contention() names other index builds or too few free parallel
+-- workers (index_build_min_workers()). It clears the flag once the build ends,
+-- however it ends, and while it waits for another reason. A cancelled build
+-- (by stop_early_index_build(), verify_index_build_workers() or an operator)
+-- is not an error: it waits again and rebuilds, after an early build cancelled
+-- for leaving the early window only once hivemind is live.
 DROP PROCEDURE IF EXISTS ENSURE_INDEXES_ARE_CREATED();
 CREATE OR REPLACE PROCEDURE ENSURE_INDEXES_ARE_CREATED(_caught_up_block INT DEFAULT NULL)
 LANGUAGE plpgsql
@@ -736,10 +965,15 @@ DECLARE
     __wait_reason TEXT;
     __wait_started TIMESTAMPTZ;
     __last_wait_notice TIMESTAMPTZ;
+    __before_live BOOLEAN;
     __early BOOLEAN;
     __capped BOOLEAN;
     __early_cancelled BOOLEAN := FALSE;
     __caught_up_reason TEXT;
+    __min_workers INT;
+    __error_state TEXT;
+    __error_message TEXT;
+    __error_detail TEXT;
     __client_check_armed BOOLEAN := COALESCE(
         (SELECT setting::INT > 0 FROM pg_settings WHERE name = 'client_connection_check_interval'), FALSE);
     __built BOOLEAN := FALSE;
@@ -815,6 +1049,19 @@ BEGIN
             ELSE
                 __wait_reason := hivesense_app.index_build_wait_reason();
             END IF;
+            IF __wait_reason IS NULL THEN
+                __before_live := hivesense_app.hivemind_live_wait_reason() IS NOT NULL;
+                __early := __before_live AND _caught_up_block IS NULL;
+                __capped := __early OR (__before_live AND hivesense_app.hivemind_finalization_pending());
+                -- committed before looking for running builds: hived starts no
+                -- registered CREATE INDEX CONCURRENTLY after the look
+                PERFORM hivesense_app.set_index_build_finalizing(TRUE);
+                COMMIT;
+                __min_workers := hivesense_app.index_build_min_workers(__capped);
+                __wait_reason := hivesense_app.index_build_contention(__min_workers);
+            ELSE
+                PERFORM hivesense_app.set_index_build_finalizing(FALSE);
+            END IF;
             EXIT WHEN __wait_reason IS NULL;
             IF __wait_started IS NULL THEN
                 __wait_started := CLOCK_TIMESTAMP();
@@ -827,11 +1074,7 @@ BEGIN
             COMMIT;
             PERFORM PG_SLEEP(10);
         END LOOP;
-        __early := hivesense_app.hivemind_live_wait_reason() IS NOT NULL;
-        __capped := __early;
-        IF __early AND _caught_up_block IS NOT NULL THEN
-            __early := FALSE;
-            __capped := hivesense_app.hivemind_finalization_pending();
+        IF __before_live AND NOT __early THEN
             RAISE NOTICE 'hivesense (its sync at block %) has caught up with hivemind''s committed head, and %: building the HNSW index before hivemind is live, with %, after waiting %',
                          _caught_up_block, hivesense_app.caught_up_index_build_condition(),
                          CASE WHEN __capped THEN 'at most hnsw_early_build_workers parallel workers while hivemind finalizes'
@@ -876,12 +1119,7 @@ BEGIN
             -- first pass's: a pass after a cancelled early build sees ours)
             __original_maintenance_work_mem := COALESCE(__original_maintenance_work_mem, __current_maintenance_work_mem);
 
-            -- Use minimum of 32 and max_parallel_workers for our target
-            __max_parallel_maintenance_workers := LEAST(32, __max_parallel_workers);
-            IF __capped THEN
-                __max_parallel_maintenance_workers := LEAST(__max_parallel_maintenance_workers,
-                    (SELECT hnsw_early_build_workers FROM hivesense_app.hivesense_app_status LIMIT 1));
-            END IF;
+            __max_parallel_maintenance_workers := hivesense_app.index_build_workers(__capped);
 
             __new_maintenance_work_mem := hivesense_app.index_build_maintenance_work_mem(__row_count);
 
@@ -910,7 +1148,8 @@ BEGIN
             __actual_workers INT;
         BEGIN
             SELECT current_setting('max_parallel_maintenance_workers')::INT INTO __actual_workers;
-            RAISE NOTICE 'Creating HNSW index for searching embeddings with % parallel workers', __actual_workers;
+            RAISE NOTICE 'Creating HNSW index for searching embeddings, requesting % parallel workers (at least % must launch; the client logs how many did)',
+                         __actual_workers, __min_workers;
         EXCEPTION WHEN OTHERS THEN
             RAISE NOTICE 'Creating HNSW index (could not determine worker count)';
         END;
@@ -919,9 +1158,9 @@ BEGIN
         -- and survive the COMMIT)
         COMMIT;
 
-        IF __early THEN
-            PERFORM SET_CONFIG('application_name', hivesense_app.early_index_build_application_name(), FALSE);
-        END IF;
+        PERFORM SET_CONFIG('application_name',
+                           CASE WHEN __early THEN hivesense_app.early_index_build_application_name()
+                                ELSE hivesense_app.index_build_application_name() END, FALSE);
 
         -- Record start time
         __start_time := CLOCK_TIMESTAMP();
@@ -950,7 +1189,10 @@ BEGIN
                         NULL; -- Ignore errors resetting workers
                     END;
 
-                    -- Retry with original settings
+                    -- Retry with original settings, under a name verify_index_build_workers()
+                    -- leaves alone (fewer workers here are deliberate)
+                    PERFORM SET_CONFIG('application_name',
+                                       CURRENT_SETTING('application_name') || ' with fallback settings', FALSE);
                     CALL hivesense_app.CREATE_HNSW_INDEX();
 
                     RAISE NOTICE 'Index creation succeeded with fallback settings';
@@ -963,15 +1205,32 @@ BEGIN
             __built := TRUE;
         EXCEPTION
             WHEN query_canceled THEN
-                IF NOT __early THEN
-                    RAISE;
-                END IF;
                 PERFORM SET_CONFIG('application_name', __application_name, FALSE);
-                RAISE NOTICE 'The early HNSW build was cancelled after %: building it once hivemind is live instead',
-                             DATE_TRUNC('second', CLOCK_TIMESTAMP() - __start_time);
-                __early_cancelled := TRUE;
+                IF __early AND hivesense_app.early_index_build_conflict() IS NOT NULL THEN
+                    RAISE NOTICE 'The early HNSW build was cancelled after %: building it once hivemind is live instead',
+                                 DATE_TRUNC('second', CLOCK_TIMESTAMP() - __start_time);
+                    __early_cancelled := TRUE;
+                ELSE
+                    RAISE NOTICE 'The HNSW build was cancelled after %: building it again once nothing holds it back',
+                                 DATE_TRUNC('second', CLOCK_TIMESTAMP() - __start_time);
+                END IF;
+            WHEN OTHERS THEN
+                PERFORM SET_CONFIG('application_name', __application_name, FALSE);
+                GET STACKED DIAGNOSTICS __error_state = RETURNED_SQLSTATE,
+                                        __error_message = MESSAGE_TEXT,
+                                        __error_detail = PG_EXCEPTION_DETAIL;
         END;
+        -- the build's transaction ends first: an update of hafd.contexts in it
+        -- could wait on the block processor's range, which waits on the build
         COMMIT;
+        PERFORM hivesense_app.set_index_build_finalizing(FALSE);
+        COMMIT;
+        IF __error_state IS NOT NULL THEN
+            IF NULLIF(__error_detail, '') IS NULL THEN
+                RAISE EXCEPTION USING ERRCODE = __error_state, MESSAGE = __error_message;
+            END IF;
+            RAISE EXCEPTION USING ERRCODE = __error_state, MESSAGE = __error_message, DETAIL = __error_detail;
+        END IF;
         EXIT WHEN __built;
     END LOOP;
     

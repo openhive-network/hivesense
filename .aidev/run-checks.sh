@@ -23,7 +23,8 @@
 #                     must not carry the wrapper-not-found WARNING); then the block
 #                     processor's start-up identity (init_local_sync_identity),
 #                     tests/test_sync_chains.sql, tests/test_early_block_processing.sql,
-#                     tests/test_caught_up_index_build.sql and tests/test_deleted_posts.sql; then
+#                     tests/test_caught_up_index_build.sql, tests/test_index_build_gate.sql and
+#                     tests/test_deleted_posts.sql; then
 #                     .aidev/endpoint_volatility_check.sql (no VOLATILE function in
 #                     hivesense_endpoints) and root() by hivesense_user, read only
 #   - events-id       CI's events_id_test (#54): seed hafd.contexts.events_id = 0
@@ -58,7 +59,11 @@
 #                     built once hivemind is live; one with capped workers),
 #                     rebuild it through the end-of-sync CALL
 #                     ensure_indexes_are_created(<block>) (waits for hivemind's
-#                     finalization, then builds not as an early build), and
+#                     finalization, then builds not as an early build),
+#                     check its host gate (waits while another session runs a
+#                     CREATE INDEX or CREATE INDEX CONCURRENTLY, finalizing flag
+#                     set; a cancelled build waits and rebuilds; a build short of
+#                     parallel workers is cancelled), and
 #                     check it exists and logged its
 #                     memory estimate, index_build_maintenance_work_mem()'s
 #                     choice for a small graph (rolled back), then the
@@ -259,6 +264,7 @@ install() {
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_sync_chains.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_early_block_processing.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_caught_up_index_build.sql || return 1
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_index_build_gate.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_deleted_posts.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f .aidev/endpoint_volatility_check.sql || return 1
     # As PostgREST runs a GET: the API role, in a read-only transaction.
@@ -1173,6 +1179,169 @@ caught_up_index_build_check() (
     exit "$rc"
 )
 
+# The HNSW build's host gate, with hivemind live and the index dropped. While
+# another session runs a plain CREATE INDEX, then a CREATE INDEX CONCURRENTLY
+# (each held in its build by an index expression that sleeps, on a scratch
+# table), the end-of-sync CALL ensure_indexes_are_created(<block>) waits naming
+# it, with hivesense's finalizing flag set (on a HAF that has it), and builds
+# once that build is cancelled, the flag cleared. A cancel of the build itself
+# (held at its lock on posts_vectors) is a logged wait, not an error, and the
+# build follows. verify_index_build_workers() cancels a session running a build
+# under index_build_application_name() with no parallel workers, once
+# min_parallel_table_scan_size 0 makes the stack's small table need them.
+# hivemind's state is put back and the scratch objects dropped afterwards, pass
+# or fail; the index is left built.
+index_build_gate_check() (
+    local saved head block name log="$out/index_build_gate.log" pid got i flag=false rc=0 command want
+    saved="$(query "select (select last_completed_block_num from hivemind_app.hive_state) || ',' || current_block_num
+                      from hafd.contexts where name = 'hivemind_app'")" || exit 1
+    head="$(query "select coalesce(consistent_block, 0) from hafd.hive_state")" || exit 1
+    restore_state() {
+        query "select pg_terminate_backend(pid) from pg_stat_activity
+                where application_name in ('hivesense_test_build', 'hivesense_test_lock', 'hivesense_app HNSW build')
+                  and pid <> pg_backend_pid()" > /dev/null
+        query "drop table if exists public.hivesense_test_build;
+               drop function if exists public.hivesense_test_slow(int);
+               update hivemind_app.hive_state set last_completed_block_num = ${saved%,*};
+               update hafd.contexts set current_block_num = ${saved#*,} where name = 'hivemind_app'" > /dev/null
+    }
+    trap 'restore_state || exit 1' EXIT
+    [ "$(query "select exists (select 1 from information_schema.columns
+                                where table_schema = 'hafd' and table_name = 'contexts' and column_name = 'is_finalizing')")" = t ] \
+        && flag=true
+    finalizing() {
+        if $flag; then
+            query "select is_finalizing from hafd.contexts where name = 'hivesense_app'"
+        else
+            echo "$1"
+        fi
+    }
+    built() {
+        query "select to_regclass('hivesense_app.' || quote_ident(hivesense_app.get_hnsw_index_name())) is not null"
+    }
+    name="$(query "select hivesense_app.get_hnsw_index_name()")" || exit 1
+    query "update hivemind_app.hive_state set last_completed_block_num = greatest($head, 2);
+           update hafd.contexts set current_block_num = $head where name = 'hivemind_app';
+           create function public.hivesense_test_slow(int) returns int immutable language plpgsql
+               as \$\$ begin perform pg_sleep(600); return \$1; end \$\$;" > /dev/null || exit 1
+    block="$(query "select hivesense_app.hivemind_committed_block()")" || exit 1
+
+    for command in "create index" "create index concurrently"; do
+        query "drop index if exists hivesense_app.$name;
+               drop table if exists public.hivesense_test_build;
+               create table public.hivesense_test_build(x int);
+               insert into public.hivesense_test_build values (1)" > /dev/null || exit 1
+        PGAPPNAME=hivesense_test_build psql "$ADMIN_URL" -q \
+            -c "$command hivesense_test_build_slow on public.hivesense_test_build ((public.hivesense_test_slow(x)))" > /dev/null 2>&1 &
+        for i in $(seq 40); do
+            got="$(query "select count(*) from pg_stat_progress_create_index
+                           where relid = 'public.hivesense_test_build'::regclass")" || exit 1
+            [ "$got" = 1 ] && break
+            sleep 0.5
+        done
+        if [ "$got" != 1 ]; then
+            echo "FAIL: no $command on public.hivesense_test_build showed in pg_stat_progress_create_index"
+            exit 1
+        fi
+        if [ "$command" = "create index" ]; then
+            want="1 other index builds running (public.hivesense_test_build)"
+        else
+            want="1 CREATE INDEX CONCURRENTLY running (public.hivesense_test_build)"
+        fi
+        psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "set client_connection_check_interval = '10s'" \
+            -c "call hivesense_app.ensure_indexes_are_created($block)" > "$log" 2>&1 &
+        pid=$!
+        for i in $(seq 40); do
+            grep -qF "$want" "$log" && break
+            sleep 0.5
+        done
+        got="$(built),$(finalizing t)" || exit 1
+        if ! grep -qF "Waiting to build the HNSW index" "$log" || ! grep -qF "$want" "$log" || [ "$got" != f,t ]; then
+            cat "$log"
+            echo "FAIL: while another session runs $command, ensure_indexes_are_created($block) did not wait naming it ('$want') with the finalizing flag set (built,flag = $got)"
+            rc=1
+        else
+            echo "ok: ensure_indexes_are_created(<block>) waits while another session runs $command, finalizing flag set ($flag: the HAF has it)"
+        fi
+        query "select pg_cancel_backend(pid) from pg_stat_activity where application_name = 'hivesense_test_build'" > /dev/null || exit 1
+        wait "$pid" || { cat "$log"; echo "FAIL: ensure_indexes_are_created($block) failed after the other $command ended"; exit 1; }
+        got="$(built),$(finalizing f)" || exit 1
+        if [ "$got" != t,f ]; then
+            cat "$log"
+            echo "FAIL: once the other $command ended, ensure_indexes_are_created($block) did not build and clear the finalizing flag (built,flag = $got)"
+            rc=1
+        else
+            echo "ok: ensure_indexes_are_created(<block>) builds once the other $command ends, finalizing flag cleared"
+        fi
+    done
+
+    query "drop index hivesense_app.$name" > /dev/null || exit 1
+    PGAPPNAME=hivesense_test_lock psql "$ADMIN_URL" -v ON_ERROR_STOP=on -q -c "begin" \
+        -c "lock table hivesense_app.posts_vectors in row exclusive mode" -c "select pg_sleep(300)" > /dev/null 2>&1 &
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -c "set client_connection_check_interval = '10s'" \
+        -c "call hivesense_app.ensure_indexes_are_created($block)" > "$log" 2>&1 &
+    pid=$!
+    for i in $(seq 60); do
+        got="$(query "select wait_event_type from pg_stat_activity
+                       where application_name = hivesense_app.index_build_application_name()")" || exit 1
+        [ "$got" = Lock ] && break
+        sleep 0.5
+    done
+    if [ "$got" != Lock ]; then
+        cat "$log"
+        echo "FAIL: no session waited at its CREATE INDEX under index_build_application_name() (wait_event_type '$got')"
+        exit 1
+    fi
+    query "select pg_cancel_backend(pid) from pg_stat_activity
+            where application_name = hivesense_app.index_build_application_name()" > /dev/null || exit 1
+    for i in $(seq 40); do
+        grep -qF "The HNSW build was cancelled after" "$log" && break
+        sleep 0.25
+    done
+    query "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'hivesense_test_lock'" > /dev/null || exit 1
+    wait "$pid" || { cat "$log"; echo "FAIL: ensure_indexes_are_created($block) failed after its build was cancelled"; exit 1; }
+    if ! grep -qF "The HNSW build was cancelled after" "$log" || grep -qF "ERROR" "$log" || [ "$(built)" != t ]; then
+        cat "$log"
+        echo "FAIL: a cancel of the end-of-sync build was not a logged wait followed by the build"
+        rc=1
+    else
+        echo "ok: a cancelled end-of-sync build logs the cancel, waits and builds, without an error"
+    fi
+
+    query "drop table if exists public.hivesense_test_build;
+           create table public.hivesense_test_build(x int);
+           insert into public.hivesense_test_build values (1)" > /dev/null || exit 1
+    PGAPPNAME="hivesense_app HNSW build" psql "$ADMIN_URL" -q -c "set max_parallel_maintenance_workers = 0" \
+        -c "create index hivesense_test_build_slow on public.hivesense_test_build ((public.hivesense_test_slow(x)))" \
+        > "$log" 2>&1 &
+    pid=$!
+    for i in $(seq 40); do
+        got="$(query "select pid from hivesense_app.building_index_build()")" || exit 1
+        [ -n "$got" ] && break
+        sleep 0.5
+    done
+    if [ -z "$got" ]; then
+        echo "FAIL: building_index_build() did not find the session building under index_build_application_name()"
+        exit 1
+    fi
+    want="$(psql "$ADMIN_URL" -v ON_ERROR_STOP=on -Atq -c "set min_parallel_table_scan_size = 0" \
+        -c "select hivesense_app.index_build_min_workers(false)")" || exit 1
+    got="$(psql "$ADMIN_URL" -v ON_ERROR_STOP=on -Atq -c "set min_parallel_table_scan_size = 0" \
+        -c "select cancelled || '|' || message from hivesense_app.verify_index_build_workers($got)")" || exit 1
+    wait "$pid"
+    if [ "$want" = 0 ]; then
+        echo "ok: SKIP verify_index_build_workers()'s cancel: the stack's max_parallel_workers is 0 ('$got')"
+    elif ! [[ "$got" =~ ^true\|Cancelled\ the\ HNSW\ build\ \(pid\ [0-9]+\):\ it\ launched\ 0\ parallel\ workers,\ fewer\ than\ the\ $want\ it\ needs ]] \
+         || ! grep -qF "canceling statement due to user request" "$log"; then
+        cat "$log"
+        echo "FAIL: verify_index_build_workers() of a build with no parallel workers (needing $want): '$got', expected its cancel"
+        rc=1
+    else
+        echo "ok: verify_index_build_workers() cancels a build that launched fewer parallel workers than it needs"
+    fi
+    exit "$rc"
+)
+
 check_hnsw_index() {
     local name exists
     name="$(query "select hivesense_app.get_hnsw_index_name()")" || return 1
@@ -1500,7 +1669,7 @@ rollback;"
 }
 
 embed_search() {
-    embed_seeded_posts "$EMBEDDING_MODEL" && early_index_build_checks && caught_up_index_build_check && search_checks embed-search && deleted_post_checks && similar_refill_checks \
+    embed_seeded_posts "$EMBEDDING_MODEL" && early_index_build_checks && caught_up_index_build_check && index_build_gate_check && search_checks embed-search && deleted_post_checks && similar_refill_checks \
         && similar_votes_mode_checks && anonymous_observer_checks
 }
 

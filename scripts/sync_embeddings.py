@@ -29,6 +29,9 @@ EMBEDS_URL = f"{API_URL}/embedding-updates"
 BATCH = 1000
 # How often an early HNSW build is checked against hivemind's stage
 EARLY_BUILD_WATCH_SECONDS = 10
+# How long after a build is first seen building its launched parallel workers
+# are counted
+WORKER_CHECK_SECONDS = 60
 
 # Set on the build's connection before its CALL: the backend then ends an early
 # build within this long of losing this process, which the watchdog dies with.
@@ -736,9 +739,32 @@ def _apply_ops(cur: Any, resolved: list[ResolvedOp]) -> None:
         """, (list(plan.vectors),))
 
 
-async def stop_early_build_while_running(dsn: str) -> None:
-    """Poll hivesense_app.stop_early_index_build() on a connection of its own
-    until cancelled, logging each cancel it reports."""
+class WorkerCheck:
+    """Which build's launched parallel workers to count: each build (a session's
+    pid and transaction start) once, WORKER_CHECK_SECONDS after it is first seen
+    building."""
+
+    def __init__(self) -> None:
+        self._build: tuple[Any, ...] | None = None
+        self._seen_at = 0.0
+        self._checked = False
+
+    def due(self, build: tuple[Any, ...] | None) -> int | None:
+        """The pid to check now, given the build seen building now, or None."""
+        if build != self._build:
+            self._build, self._seen_at, self._checked = build, time.monotonic(), False
+        if build is None or self._checked or time.monotonic() - self._seen_at < WORKER_CHECK_SECONDS:
+            return None
+        self._checked = True
+        pid: int = build[0]
+        return pid
+
+
+async def watch_build_while_running(dsn: str) -> None:
+    """Poll, on a connection of its own until cancelled,
+    hivesense_app.stop_early_index_build() and, once per build,
+    hivesense_app.verify_index_build_workers(), logging what they report."""
+    check = WorkerCheck()
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as aconn:
         while True:
             await asyncio.sleep(EARLY_BUILD_WATCH_SECONDS)
@@ -746,14 +772,23 @@ async def stop_early_build_while_running(dsn: str) -> None:
             row = await cur.fetchone()
             if row is not None and row[0]:
                 logging.warning("%s", row[0])
+            cur = await aconn.execute("SELECT pid, started FROM hivesense_app.building_index_build()")
+            pid = check.due(await cur.fetchone())
+            if pid is None:
+                continue
+            cur = await aconn.execute(
+                "SELECT cancelled, message FROM hivesense_app.verify_index_build_workers(%s)", (pid,))
+            row = await cur.fetchone()
+            if row is not None and row[1]:
+                logging.log(logging.WARNING if row[0] else logging.INFO, "%s", row[1])
 
 
 async def create_indexes_with_live_notices(dsn: str, caught_up_block: int | None = None) -> None:
     """Run index creation in async mode with live notice output, while
-    stop_early_build_while_running() watches an early build. With
-    caught_up_block, the block the syncer's sync has reached, it builds the
-    end-of-sync index instead of an early one."""
-    watcher = asyncio.create_task(stop_early_build_while_running(dsn))
+    watch_build_while_running() watches the build. With caught_up_block, the
+    block the syncer's sync has reached, it builds the end-of-sync index instead
+    of an early one."""
+    watcher = asyncio.create_task(watch_build_while_running(dsn))
     try:
         # autocommit: the procedure commits between its steps, which it cannot do
         # inside an explicit transaction block
@@ -986,6 +1021,10 @@ def main() -> None:
     conn = psycopg.connect(DB_DSN)
     conn = setup_notice_handler(conn)
     acquire_app_locks(conn)
+    # a build that died with an earlier run of the syncer may have left it set
+    with conn.cursor() as cur:
+        cur.execute("SELECT hivesense_app.set_index_build_finalizing(FALSE)")
+    conn.commit()
 
     # fetch server status and validate. /sync-chains (newer upstreams) lists
     # every chain the server can supply; /sync-settings describes its primary

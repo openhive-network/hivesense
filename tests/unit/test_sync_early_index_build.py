@@ -3,7 +3,8 @@
 
 start_background_index_build runs ensure_indexes_are_created in a background
 thread, on an autocommit connection of its own, while a second autocommit
-connection polls stop_early_index_build until the CALL returns. IndexBuild
+connection polls stop_early_index_build until the CALL returns, and once per
+build counts its launched workers with verify_index_build_workers. IndexBuild
 decides after each batch, and while the syncer has caught up with hivemind,
 whether to build, from the database's state. psycopg's connections
 are stubbed: no database or network needed.
@@ -32,19 +33,27 @@ CALL_CAUGHT_UP = "CALL hivesense_app.ensure_indexes_are_created(%s)"
 CLIENT_CHECK = "SET client_connection_check_interval = '10s'"
 STOP = "SELECT hivesense_app.stop_early_index_build()"
 CANCELLED = "cancelled the early HNSW build (pid 7): hivemind is in stage MASSIVE_WITH_INDEXES, not MASSIVE_WITHOUT_INDEXES"
+BUILDING = "SELECT pid, started FROM hivesense_app.building_index_build()"
+VERIFY = "SELECT cancelled, message FROM hivesense_app.verify_index_build_workers(%s)"
+SHORT = ("Cancelled the HNSW build (pid 7): it launched 0 parallel workers, fewer than the 8 it needs "
+         "(hnsw_min_build_workers); it builds again once enough are free")
+LAUNCHED = "The HNSW build (pid 7) launched 8 parallel workers (at least 8 needed)"
 
 
 class FakeAsyncConnection:
     """An async connection of the build or of its watcher: records each
     statement with its autocommit mode. The CALL waits for `release`; each STOP
-    answers the next of `stops`, then None."""
+    answers the next of `stops`, then None; BUILDING answers `building` (a
+    build's pid and start, or None), VERIFY the next of `verdicts`."""
 
     def __init__(self: Self, autocommit: bool, release: threading.Event, stops: list[str],
-                 error: Exception | None) -> None:
+                 error: Exception | None, building: list[Any], verdicts: list[tuple[bool, str]]) -> None:
         self.autocommit = autocommit
         self.release = release
         self.stops = stops
         self.error = error
+        self.building = building
+        self.verdicts = verdicts
         self.calls: list[tuple[str, bool]] = []
         self.params: list[Any] = []
         self.closed = False
@@ -67,6 +76,10 @@ class FakeAsyncConnection:
         self.params.append(params)
         if sql == STOP:
             self.result = (self.stops.pop(0) if self.stops else None,)
+        elif sql == BUILDING:
+            self.result = self.building[0]
+        elif sql == VERIFY:
+            self.result = self.verdicts.pop(0)
         elif sql in (CALL, CALL_CAUGHT_UP):
             while not self.release.is_set():
                 await asyncio.sleep(0.005)
@@ -83,10 +96,12 @@ class AsyncConnectionStubs(unittest.TestCase):
         self.release = threading.Event()
         self.stops: list[str] = []
         self.error: Exception | None = None
+        self.building: list[Any] = [None]
+        self.verdicts: list[tuple[bool, str]] = []
         self.connections: list[FakeAsyncConnection] = []
 
         async def connect(dsn: str, autocommit: bool = False) -> FakeAsyncConnection:
-            conn = FakeAsyncConnection(autocommit, self.release, self.stops, self.error)
+            conn = FakeAsyncConnection(autocommit, self.release, self.stops, self.error, self.building, self.verdicts)
             self.connections.append(conn)
             return conn
 
@@ -113,11 +128,47 @@ class EarlyIndexBuild(AsyncConnectionStubs):
         self.assertEqual(len(builds), 1)
         self.assertEqual(builds[0].calls, [(CLIENT_CHECK, True), (CALL, True)])
         self.assertEqual(len(watchers), 1)
-        self.assertEqual(set(watchers[0].calls), {(STOP, True)})
+        self.assertEqual(set(watchers[0].calls), {(STOP, True), (BUILDING, True)})
         self.assertTrue(all(c.closed for c in self.connections))
         polls = len(watchers[0].calls)
         time.sleep(0.05)
         self.assertEqual(len(watchers[0].calls), polls)  # the watcher stopped with the build
+
+    def wait_for_verifies(self: Self, count: int) -> list[Any]:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            verifies = [p for c in self.of(VERIFY) for (sql, _), p in zip(c.calls, c.params) if sql == VERIFY]
+            if len(verifies) >= count:
+                return verifies
+            time.sleep(0.01)
+        self.fail(f"fewer than {count} worker checks ran")
+
+    def test_counts_each_builds_workers_once_after_the_check_delay_and_logs_a_cancel(self: Self) -> None:
+        self.enterContext(mock.patch.object(s, "WORKER_CHECK_SECONDS", 0.05))
+        self.verdicts.extend([(True, SHORT), (False, LAUNCHED)])
+        started = datetime(2026, 12, 10, 22, 29, 42, tzinfo=timezone.utc)
+        self.building[0] = (7, started)
+        with self.assertLogs(level="INFO") as logs:
+            build = s.start_background_index_build(112363114)
+            self.assertEqual(self.wait_for_verifies(1), [(7,)])
+            # the same session rebuilds after the cancel: a new transaction start
+            self.building[0] = (7, started + timedelta(minutes=5))
+            self.assertEqual(self.wait_for_verifies(2), [(7,), (7,)])
+            time.sleep(0.15)  # no second check of either build
+            self.release.set()
+            build.result(5)
+        self.assertEqual(len(self.wait_for_verifies(2)), 2)
+        self.assertIn(f"WARNING:root:{SHORT}", logs.output)
+        self.assertIn(f"INFO:root:{LAUNCHED}", logs.output)
+
+    def test_checks_no_workers_before_the_build_has_built_for_the_check_delay(self: Self) -> None:
+        self.building[0] = (7, datetime(2026, 12, 10, 22, 29, 42, tzinfo=timezone.utc))
+        build = s.start_background_index_build()
+        time.sleep(0.1)  # several polls, well within WORKER_CHECK_SECONDS
+        self.release.set()
+        build.result(5)
+        self.assertEqual(self.of(VERIFY), [])
+        self.assertTrue(self.of(BUILDING))
 
     def test_a_failed_build_is_raised_by_its_future_and_stops_the_watcher(self: Self) -> None:
         self.error = psycopg.errors.DiskFull("could not resize shared memory segment")
