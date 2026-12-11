@@ -246,6 +246,19 @@ evaluates it while it waits for hivemind's head and after each empty page, the b
 both run the build in the background with `CALL hivesense_app.ensure_indexes_are_created(<block>)` and keep applying
 (their inserts wait for the build). It is not an early build: the early-build watchdog
 leaves it alone, and it too needs `client_connection_check_interval` set at the `CALL`.
+Once any build (early, end-of-sync or with hivemind live) may start so, it also waits for the host: it sets hivesense's
+finalizing flag in HAF (`hive.app_set_finalizing`, so hived starts no `CREATE INDEX CONCURRENTLY` of an index registered
+with `hive.register_index_dependency` meanwhile, up to its `psql-index-build-max-deferral`), and then waits
+(`hivesense_app.index_build_contention()`) while another session runs a plain `CREATE INDEX` or `REINDEX` (HAF restoring
+its indexes, an application's finalization: they take the parallel workers and the memory the graph needs), while one
+runs a `CREATE INDEX CONCURRENTLY` already started (the build's snapshot would hold it at its wait phases for the whole
+build), or while fewer than `--hnsw-min-build-workers` (default 8) parallel workers are free (`max_parallel_workers`
+less the running ones). That floor is capped at the workers the build requests, and is 0 for a table pgvector builds
+without workers (below `min_parallel_table_scan_size`). The wait notice names what it waits for. The flag is cleared
+once the build ends, however it ends, while the procedure waits for any other reason, and when the block processor
+or the syncer starts. PostgreSQL allots a build its parallel workers only when it launches, so about 60 s into each
+build the watchdog counts the workers it launched (`hivesense_app.verify_index_build_workers()`) and logs them, and
+cancels a build short of the floor; a cancelled build is no error: the procedure waits again and rebuilds.
 Once a build ends, the running block processor or syncer decides afresh from the database: an index that is missing
 again (dropped, or its build failed) is rebuilt as soon as a build may start, without a restart; a failed build is
 logged and the next one starts no sooner than 5 minutes later.

@@ -33,7 +33,11 @@ background thread: the procedure waits for hivemind to be live (unless it
 builds early) and commits between its steps, neither of which it can do inside
 the driver's transaction. Meanwhile another connection
 polls hivesense_app.stop_early_index_build(), which cancels an early build once
-hivemind leaves the stage it may overlap. Ranges keep being processed meanwhile
+hivemind leaves the stage it may overlap, and WORKER_CHECK_SECONDS into each
+build hivesense_app.verify_index_build_workers(), which cancels a build that
+launched too few parallel workers (the procedure then waits and rebuilds).
+The first range of a process clears hivesense's finalizing flag, which a build
+that died with its client may have left set. Ranges keep being processed meanwhile
 (their inserts wait while the index is being built). The next range after a build
 ends logs it if it failed and decides afresh from the database, so an index
 dropped or never built is built again, at most once per INDEX_BUILD_RETRY_SECONDS
@@ -76,6 +80,7 @@ if not logging.getLogger().handlers:
 _CONFIG = None
 _INDEX_BUILD: Future[None] | None = None
 _INDEX_BUILD_FAILED_AT: float | None = None
+_FINALIZING_CLEARED = False
 
 INITIAL_RETRY_DELAY = 5
 MAX_RETRY_DELAY = 120
@@ -87,6 +92,10 @@ MIN_REQUEST_TIMEOUT = 300
 
 # How often an early HNSW build is checked against hivemind's stage.
 EARLY_BUILD_WATCH_SECONDS = 10
+
+# How long after a build is first seen building its launched parallel workers
+# are counted
+WORKER_CHECK_SECONDS = 60
 
 # Set on the build's connection before its CALL: the backend then ends an early
 # build within this long of losing this process, which the watchdog above dies
@@ -269,26 +278,57 @@ class _NoticeLog:
         log.info("%s", notice.strip())
 
 
-def _stop_early_build_until(dsn: str, done: threading.Event) -> None:
-    """Poll hivesense_app.stop_early_index_build() on a connection of its own
-    until `done` is set, logging each cancel it reports."""
+class _WorkerCheck:
+    """Which build's launched parallel workers to count: each build (a session's
+    pid and transaction start) once, WORKER_CHECK_SECONDS after it is first seen
+    building."""
+
+    def __init__(self) -> None:
+        self._build: tuple[Any, ...] | None = None
+        self._seen_at = 0.0
+        self._checked = False
+
+    def due(self, build: tuple[Any, ...] | None) -> int | None:
+        """The pid to check now, given the build seen building now, or None."""
+        if build != self._build:
+            self._build, self._seen_at, self._checked = build, time.monotonic(), False
+        if build is None or self._checked or time.monotonic() - self._seen_at < WORKER_CHECK_SECONDS:
+            return None
+        self._checked = True
+        pid: int = build[0]
+        return pid
+
+
+def _watch_build_until(dsn: str, done: threading.Event) -> None:
+    """Poll, on a connection of its own until `done` is set,
+    hivesense_app.stop_early_index_build() and, once per build,
+    hivesense_app.verify_index_build_workers(), logging what they report."""
     conn = psycopg2.connect(dsn)
     try:
         conn.autocommit = True
+        check = _WorkerCheck()
         with conn.cursor() as cur:
             while not done.wait(EARLY_BUILD_WATCH_SECONDS):
                 cur.execute("SELECT hivesense_app.stop_early_index_build()")
                 stopped = cur.fetchone()[0]
                 if stopped:
                     log.warning("%s", stopped)
+                cur.execute("SELECT pid, started FROM hivesense_app.building_index_build()")
+                pid = check.due(cur.fetchone())
+                if pid is None:
+                    continue
+                cur.execute("SELECT cancelled, message FROM hivesense_app.verify_index_build_workers(%s)", (pid,))
+                cancelled, message = cur.fetchone()
+                if message:
+                    log.log(logging.WARNING if cancelled else logging.INFO, "%s", message)
     finally:
         conn.close()
 
 
 def _build_indexes(dsn: str, caught_up_block: int | None) -> None:
     done = threading.Event()
-    watcher = threading.Thread(target=_stop_early_build_until, args=(dsn, done),
-                               name="hnsw-early-build-watch", daemon=True)
+    watcher = threading.Thread(target=_watch_build_until, args=(dsn, done),
+                               name="hnsw-build-watch", daemon=True)
     watcher.start()
     try:
         conn = psycopg2.connect(dsn)
@@ -381,9 +421,12 @@ def _decide_index_build(conn: psycopg2.extensions.connection, cur: psycopg2.exte
 
 def process_blocks(conn, first_block, last_block) -> None:
     """Entry point called by haf_app_driver.py inside its transaction."""
-    global _INDEX_BUILD
+    global _INDEX_BUILD, _FINALIZING_CLEARED
     cfg = _load_config(conn)
     cur = conn.cursor()
+    if not _FINALIZING_CLEARED:
+        cur.execute("SELECT hivesense_app.set_index_build_finalizing(FALSE)")
+        _FINALIZING_CLEARED = True
     # hivemind's pg_search BM25 index on hive_post_data makes paradedb emit
     # "Aggregate Scan (DataFusion) not used" warnings for our joins on every
     # range; not actionable here, so silence it (placeholder GUC, harmless
