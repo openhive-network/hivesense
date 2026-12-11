@@ -69,6 +69,7 @@ print_help () {
     echo "  --hnsw-early-build-blocks=NUMBER      Build the HNSW index before hivemind is live once this close to the chain's estimated head block, while hivemind syncs without indexes (default 0: early builds are off, the index is built once hivemind is live; an early build blocks the syncer while it runs and slows every later insert, so on a mainnet replay hivesense fell further behind hivemind than without it)"
     echo "  --hnsw-early-build-workers=NUMBER     Most parallel workers an early HNSW build uses (default 8)"
     echo "  --hnsw-min-build-workers=NUMBER       Fewest parallel workers an HNSW build waits to be free for and must launch, else it is cancelled and rebuilt; capped at the workers the build requests (default 8)"
+    echo "  --hnsw-compaction-wait-minutes=NUMBER Longest an HNSW build waits, from when hivemind went live, for hivemind to compact hive_posts, then builds anyway (default 45)"
     echo "  --use-reduced-embeddings=BOOL         Enable dimension reduction (true/false, yes/no, on/off, 1/0, case insensitive)"
     echo "  --reduced-dim=NUMBER                  Reduced dimension size"
     echo "  --reduction-mode=MODE                 Reduction method: 'none', 'pca', or 'slice' (matryoshka truncation)"
@@ -126,6 +127,7 @@ EF_CEILING=500
 HNSW_EARLY_BUILD_BLOCKS=0
 HNSW_EARLY_BUILD_WORKERS=8
 HNSW_MIN_BUILD_WORKERS=8
+HNSW_COMPACTION_WAIT_MINUTES=45
 ALLOW_DEBUGGING=false
 
 while [ $# -gt 0 ]; do
@@ -250,6 +252,9 @@ while [ $# -gt 0 ]; do
     --hnsw-min-build-workers=*)
         HNSW_MIN_BUILD_WORKERS="${1#*=}"
         ;;
+    --hnsw-compaction-wait-minutes=*)
+        HNSW_COMPACTION_WAIT_MINUTES="${1#*=}"
+        ;;
     --num-ctx=*)
         NUM_CTX="${1#*=}"
         ;;
@@ -290,8 +295,8 @@ if ! [[ "$EF_FLOOR" =~ ^[0-9]+$ && "$EF_MULTIPLIER" =~ ^[0-9]+$ && "$EF_CEILING"
 fi
 
 if ! [[ "$HNSW_EARLY_BUILD_BLOCKS" =~ ^[0-9]+$ && "$HNSW_EARLY_BUILD_WORKERS" =~ ^[0-9]+$
-        && "$HNSW_MIN_BUILD_WORKERS" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: --hnsw-early-build-blocks, --hnsw-early-build-workers and --hnsw-min-build-workers take a whole number" >&2
+        && "$HNSW_MIN_BUILD_WORKERS" =~ ^[0-9]+$ && "$HNSW_COMPACTION_WAIT_MINUTES" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --hnsw-early-build-blocks, --hnsw-early-build-workers, --hnsw-min-build-workers and --hnsw-compaction-wait-minutes take a whole number" >&2
     exit 1
 fi
 
@@ -367,6 +372,7 @@ psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on -c "
   SET pg_temp.HNSW_EARLY_BUILD_BLOCKS TO ${HNSW_EARLY_BUILD_BLOCKS};
   SET pg_temp.HNSW_EARLY_BUILD_WORKERS TO ${HNSW_EARLY_BUILD_WORKERS};
   SET pg_temp.HNSW_MIN_BUILD_WORKERS TO ${HNSW_MIN_BUILD_WORKERS};
+  SET pg_temp.HNSW_COMPACTION_WAIT_MINUTES TO ${HNSW_COMPACTION_WAIT_MINUTES};
   SET pg_temp.ALLOW_DEBUGGING   TO ${ALLOW_DEBUGGING};
   SET SEARCH_PATH TO ${HIVESENSE_SCHEMA};
 " -f "$SRCPATH/db/database_schema.sql"

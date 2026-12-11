@@ -686,11 +686,10 @@ $$;
 -- it against an estimated head that keeps advancing with the wall clock while
 -- no block arrives, so it stays MASSIVE_WITHOUT_INDEXES until HAF is live. Not
 -- with HAF live and hivemind behind it: hivemind then catches up, which the
--- build's snapshot would slow. The build ends about an hour before hivemind's
--- hive_posts compaction looks for older snapshots, so it does not make hivemind
--- skip it. This build is not an early one: stop_early_index_build() leaves it
--- alone; while hivemind's finalization is pending it uses at most
--- hnsw_early_build_workers parallel workers.
+-- build's snapshot would slow. This build is not an early one:
+-- stop_early_index_build() leaves it alone, and ENSURE_INDEXES_ARE_CREATED()
+-- holds it back while hivemind finalizes or owes its hive_posts compaction
+-- (hivemind_post_sync_wait_reason()).
 CREATE OR REPLACE FUNCTION hivesense_app.caught_up_index_build_wait_reason(_block INT)
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -761,13 +760,16 @@ $$;
 -- hive.register_index_dependency (for up to its psql-index-build-max-deferral),
 -- so none starts under the HNSW build. hivesense's context has no loop stage, so
 -- hive.finalizing_contexts() lists it only through this flag. Writes only a
--- change; does nothing on a HAF without the flag.
+-- change; does nothing on a HAF without the flag, nor without a hivesense_app
+-- context (hive.app_set_finalizing() raises for a missing one).
 CREATE OR REPLACE FUNCTION hivesense_app.set_index_build_finalizing(_finalizing BOOLEAN)
 RETURNS VOID
 LANGUAGE plpgsql
 VOLATILE
 AS
 $$
+DECLARE
+    __finalizing BOOLEAN;
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
@@ -775,7 +777,11 @@ BEGIN
     ) THEN
         RETURN;
     END IF;
-    IF (SELECT is_finalizing FROM hafd.contexts WHERE name = 'hivesense_app') IS DISTINCT FROM _finalizing THEN
+    SELECT is_finalizing INTO __finalizing FROM hafd.contexts WHERE name = 'hivesense_app';
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    IF __finalizing IS DISTINCT FROM _finalizing THEN
         PERFORM hive.app_set_finalizing('{hivesense_app}', _finalizing);
     END IF;
 END;
@@ -871,6 +877,100 @@ BEGIN
 END;
 $$;
 
+-- Whether hivemind owes its hive_posts compaction: hivemind sets
+-- hive_state.hive_posts_compaction_owed with its first finalization marker and
+-- clears it once the VACUUM (FULL) of hive_posts after it went live ran, which
+-- waits for every older snapshot first (up to its --compaction-horizon-wait)
+-- and, given up, leaves the flag set until hivemind starts again. FALSE on a
+-- hivemind without the column.
+CREATE OR REPLACE FUNCTION hivesense_app.hivemind_compaction_owed()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+AS
+$$
+DECLARE
+    __owed BOOLEAN;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_schema = 'hivemind_app' AND table_name = 'hive_state'
+           AND column_name = 'hive_posts_compaction_owed'
+    ) THEN
+        RETURN FALSE;
+    END IF;
+    EXECUTE 'SELECT hive_posts_compaction_owed FROM hivemind_app.hive_state LIMIT 1' INTO __owed;
+    RETURN COALESCE(__owed, FALSE);
+END;
+$$;
+
+-- Why a build that is not early must not start yet for hivemind's own work
+-- after its massive sync, or NULL once it may: not while hivemind's
+-- finalization is pending with hivemind not live (its CREATE INDEX steps, with
+-- other work between them, need the workers and memory the graph would take),
+-- nor while hivemind owes its hive_posts compaction
+-- (hivemind_compaction_owed()): the build's snapshot would hold the compaction
+-- for the whole build or make hivemind give it up. With hivemind live the
+-- compaction wait lasts at most hnsw_compaction_wait_minutes from when this
+-- first saw hivemind live (hivesense_app_status.hivemind_live_since, cleared
+-- whenever hivemind is seen not live), since a compaction hivemind gave up
+-- stays owed until hivemind starts again; past it, it logs once that it gave up
+-- (hivemind_compaction_wait_given_up) and returns NULL. An early build runs
+-- during hivemind's massive sync, with its finalization pending by definition,
+-- and is cancelled when hivemind leaves it (stop_early_index_build()), so it
+-- does not wait for this.
+CREATE OR REPLACE FUNCTION hivesense_app.hivemind_post_sync_wait_reason()
+RETURNS TEXT
+LANGUAGE plpgsql
+VOLATILE
+AS
+$$
+DECLARE
+    __live BOOLEAN := hivesense_app.hivemind_live_wait_reason() IS NULL;
+    __status RECORD;
+BEGIN
+    IF __live THEN
+        UPDATE hivesense_app.hivesense_app_status
+           SET hivemind_live_since = CLOCK_TIMESTAMP()
+         WHERE hivemind_live_since IS NULL;
+    ELSE
+        UPDATE hivesense_app.hivesense_app_status
+           SET hivemind_live_since = NULL, hivemind_compaction_wait_given_up = FALSE
+         WHERE hivemind_live_since IS NOT NULL OR hivemind_compaction_wait_given_up;
+        IF hivesense_app.hivemind_finalization_pending() THEN
+            RETURN 'hivemind finalizes its massive sync (hive_state.last_completed_block_num = 1): '
+                   || 'its index builds need the parallel workers and memory the graph would take';
+        END IF;
+    END IF;
+    IF NOT hivesense_app.hivemind_compaction_owed() THEN
+        RETURN NULL;
+    END IF;
+    IF NOT __live THEN
+        RETURN 'hivemind owes its hive_posts compaction (hive_state.hive_posts_compaction_owed), '
+               || 'which it runs once live and only with no older snapshot open';
+    END IF;
+    SELECT s.hivemind_live_since, s.hnsw_compaction_wait_minutes, s.hivemind_compaction_wait_given_up
+      INTO __status
+      FROM hivesense_app.hivesense_app_status AS s
+     LIMIT 1;
+    IF __status.hivemind_compaction_wait_given_up THEN
+        RETURN NULL;
+    END IF;
+    IF CLOCK_TIMESTAMP() < __status.hivemind_live_since + MAKE_INTERVAL(mins => __status.hnsw_compaction_wait_minutes) THEN
+        RETURN FORMAT('hivemind, live since %s, has not compacted hive_posts yet (hive_state.hive_posts_compaction_owed); '
+                      'waiting for it until %s minutes after it went live (hnsw_compaction_wait_minutes)',
+                      DATE_TRUNC('second', __status.hivemind_live_since), __status.hnsw_compaction_wait_minutes);
+    END IF;
+    UPDATE hivesense_app.hivesense_app_status SET hivemind_compaction_wait_given_up = TRUE;
+    RAISE NOTICE 'Gave up waiting for hivemind''s hive_posts compaction: still owed % after hivemind went live at % '
+                 '(hnsw_compaction_wait_minutes = %), so hivemind gave it up or does not run it until its next start; '
+                 'building the HNSW index anyway',
+                 DATE_TRUNC('second', CLOCK_TIMESTAMP() - __status.hivemind_live_since),
+                 DATE_TRUNC('second', __status.hivemind_live_since), __status.hnsw_compaction_wait_minutes;
+    RETURN NULL;
+END;
+$$;
+
 -- hivesense's running HNSW build once its CREATE INDEX builds (past its lock
 -- wait): its pid, and when its transaction started, which tells a rebuild by the
 -- same session apart. No row otherwise, nor for a build retrying with its
@@ -913,9 +1013,7 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM hivesense_app.building_index_build() AS b WHERE b.pid = _pid) THEN
         RETURN;
     END IF;
-    __needed := hivesense_app.index_build_min_workers(
-        COALESCE(__early, FALSE)
-        OR (hivesense_app.hivemind_live_wait_reason() IS NOT NULL AND hivesense_app.hivemind_finalization_pending()));
+    __needed := hivesense_app.index_build_min_workers(COALESCE(__early, FALSE));
     IF __launched >= __needed THEN
         message := FORMAT('The HNSW build (pid %s) launched %s parallel workers (at least %s needed)',
                           _pid, __launched, __needed);
@@ -945,10 +1043,11 @@ $$;
 -- Given _caught_up_block, the block hivesense has processed every block up to,
 -- it builds no early index but the end-of-sync one, as soon as
 -- caught_up_index_build_wait_reason(_caught_up_block) or hivemind's being live
--- lets it, with every parallel worker once hivemind's finalization is committed
--- and at most hnsw_early_build_workers before; that too only with the client
--- check armed.
--- Once a build may start so, it sets hivesense's finalizing flag
+-- lets it, with every parallel worker; that too only with the client check
+-- armed.
+-- Once a build that is not early may start so, it waits on as long as
+-- hivemind_post_sync_wait_reason() names hivemind's finalization or its owed
+-- hive_posts compaction. Once a build may start so, it sets hivesense's finalizing flag
 -- (set_index_build_finalizing()) and waits on as long as
 -- index_build_contention() names other index builds or too few free parallel
 -- workers (index_build_min_workers()). It clears the flag once the build ends,
@@ -967,7 +1066,6 @@ DECLARE
     __last_wait_notice TIMESTAMPTZ;
     __before_live BOOLEAN;
     __early BOOLEAN;
-    __capped BOOLEAN;
     __early_cancelled BOOLEAN := FALSE;
     __caught_up_reason TEXT;
     __min_workers INT;
@@ -1052,12 +1150,16 @@ BEGIN
             IF __wait_reason IS NULL THEN
                 __before_live := hivesense_app.hivemind_live_wait_reason() IS NOT NULL;
                 __early := __before_live AND _caught_up_block IS NULL;
-                __capped := __early OR (__before_live AND hivesense_app.hivemind_finalization_pending());
+                IF NOT __early THEN
+                    __wait_reason := hivesense_app.hivemind_post_sync_wait_reason();
+                END IF;
+            END IF;
+            IF __wait_reason IS NULL THEN
                 -- committed before looking for running builds: hived starts no
                 -- registered CREATE INDEX CONCURRENTLY after the look
                 PERFORM hivesense_app.set_index_build_finalizing(TRUE);
                 COMMIT;
-                __min_workers := hivesense_app.index_build_min_workers(__capped);
+                __min_workers := hivesense_app.index_build_min_workers(__early);
                 __wait_reason := hivesense_app.index_build_contention(__min_workers);
             ELSE
                 PERFORM hivesense_app.set_index_build_finalizing(FALSE);
@@ -1075,10 +1177,8 @@ BEGIN
             PERFORM PG_SLEEP(10);
         END LOOP;
         IF __before_live AND NOT __early THEN
-            RAISE NOTICE 'hivesense (its sync at block %) has caught up with hivemind''s committed head, and %: building the HNSW index before hivemind is live, with %, after waiting %',
+            RAISE NOTICE 'hivesense (its sync at block %) has caught up with hivemind''s committed head, and %: building the HNSW index before hivemind is live, with every parallel worker, after waiting %',
                          _caught_up_block, hivesense_app.caught_up_index_build_condition(),
-                         CASE WHEN __capped THEN 'at most hnsw_early_build_workers parallel workers while hivemind finalizes'
-                              ELSE 'every parallel worker' END,
                          COALESCE(DATE_TRUNC('second', CLOCK_TIMESTAMP() - __wait_started), INTERVAL '0');
         ELSIF __early THEN
             RAISE NOTICE 'hivemind syncs without indexes and hivesense, at block %, is within hnsw_early_build_blocks of the estimated head block % (HAF''s block %): building the HNSW index early, after waiting %',
@@ -1119,7 +1219,7 @@ BEGIN
             -- first pass's: a pass after a cancelled early build sees ours)
             __original_maintenance_work_mem := COALESCE(__original_maintenance_work_mem, __current_maintenance_work_mem);
 
-            __max_parallel_maintenance_workers := hivesense_app.index_build_workers(__capped);
+            __max_parallel_maintenance_workers := hivesense_app.index_build_workers(__early);
 
             __new_maintenance_work_mem := hivesense_app.index_build_maintenance_work_mem(__row_count);
 
@@ -1133,8 +1233,7 @@ BEGIN
             RAISE NOTICE 'Setting maintenance_work_mem to % (was: %)', __new_maintenance_work_mem, __original_maintenance_work_mem;
             RAISE NOTICE 'Setting max_parallel_maintenance_workers to % (was: %)%',
                         __max_parallel_maintenance_workers, __original_maintenance_workers,
-                        CASE WHEN __early THEN ', at most hnsw_early_build_workers for an early build'
-                             WHEN __capped THEN ', at most hnsw_early_build_workers while hivemind finalizes' ELSE '' END;
+                        CASE WHEN __early THEN ', at most hnsw_early_build_workers for an early build' ELSE '' END;
         EXCEPTION WHEN OTHERS THEN
             -- In case of any error, continue with default settings
             RAISE NOTICE 'Could not set parallel workers settings: %', SQLERRM;

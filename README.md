@@ -238,14 +238,22 @@ ready then either) nor with hivemind behind HAF's last block: hivemind still syn
 the syncer's inserts. hivemind's HAF stage cannot tell the index phase: HAF measures it against an estimated head that
 follows the wall clock while no block arrives, so it stays `MASSIVE_WITHOUT_INDEXES` until HAF is live. The build logs
 the blocks, HAF's readiness and its sync state it decided on (`hivesense_app.caught_up_index_build_condition()`).
-Until hivemind's finalization is committed
-(`hivemind_app.hive_state.last_completed_block_num` above 1) the build shares the host with it and uses at most
-`--hnsw-early-build-workers` parallel workers; it ends well before hivemind compacts `hive_posts`, which hivemind does
-only when no older snapshot is open (it skips the compaction after waiting `--compaction-horizon-wait`). The decision is `hivesense_app.caught_up_index_build_wait_reason(<block>)`; the syncer
+The decision is `hivesense_app.caught_up_index_build_wait_reason(<block>)`; the syncer
 evaluates it while it waits for hivemind's head and after each empty page, the block processor after each range, and
 both run the build in the background with `CALL hivesense_app.ensure_indexes_are_created(<block>)` and keep applying
 (their inserts wait for the build). It is not an early build: the early-build watchdog
 leaves it alone, and it too needs `client_connection_check_interval` set at the `CALL`.
+Once a build that is not early (end-of-sync or with hivemind live) may start so, it waits for hivemind's own work after
+its massive sync (`hivesense_app.hivemind_post_sync_wait_reason()`): while hivemind's finalization is pending
+(`hivemind_app.hive_state.last_completed_block_num` 1) and hivemind is not live, since its finalization runs several
+`CREATE INDEX` steps with other work between them, and then while hivemind owes its `hive_posts` compaction
+(`hivemind_app.hive_state.hive_posts_compaction_owed`, which hivemind sets with its finalization marker): hivemind runs
+that `VACUUM (FULL)` once live and only when no older snapshot is open, so a build running then would hold it for the
+whole build or make hivemind skip it (after `--compaction-horizon-wait`). A skipped compaction stays owed until hivemind
+starts again, so with hivemind live this waits at most `--hnsw-compaction-wait-minutes` (default 45) from when the wait
+first saw hivemind live (`hivesense_app_status.hivemind_live_since`), then logs that it gave up and builds. A hivemind
+without that column owes nothing. An early build does not wait for this: it runs during hivemind's massive sync and is
+cancelled when hivemind leaves it.
 Once any build (early, end-of-sync or with hivemind live) may start so, it also waits for the host: it sets hivesense's
 finalizing flag in HAF (`hive.app_set_finalizing`, so hived starts no `CREATE INDEX CONCURRENTLY` of an index registered
 with `hive.register_index_dependency` meanwhile, up to its `psql-index-build-max-deferral`), and then waits

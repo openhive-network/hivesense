@@ -264,7 +264,17 @@ install() {
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_sync_chains.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_early_block_processing.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_caught_up_index_build.sql || return 1
-    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_index_build_gate.sql || return 1
+    local gate_log
+    gate_log="$(mktemp)"
+    psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_index_build_gate.sql > "$gate_log" 2>&1 \
+        || { cat "$gate_log"; rm -f "$gate_log"; return 1; }
+    cat "$gate_log"
+    if [ "$(grep -c "Gave up waiting for hivemind's hive_posts compaction" "$gate_log")" != 1 ]; then
+        rm -f "$gate_log"
+        echo "FAIL: hivemind_post_sync_wait_reason() past hnsw_compaction_wait_minutes did not log its give-up exactly once"
+        return 1
+    fi
+    rm -f "$gate_log"
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_deleted_posts.sql || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f .aidev/endpoint_volatility_check.sql || return 1
     # As PostgREST runs a GET: the API role, in a read-only transaction.
