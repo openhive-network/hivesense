@@ -59,7 +59,8 @@
 #                     built once hivemind is live; one with capped workers),
 #                     rebuild it through the end-of-sync CALL
 #                     ensure_indexes_are_created(<block>) (waits for hivemind's
-#                     finalization, then builds not as an early build),
+#                     finalization with the finalizing flag set, then builds
+#                     not as an early build and clears it),
 #                     check its host gate (waits while another session runs a
 #                     CREATE INDEX or CREATE INDEX CONCURRENTLY, finalizing flag
 #                     set; a cancelled build waits and rebuilds; a build short of
@@ -1138,12 +1139,13 @@ early_index_build_checks() (
 # the index dropped, client_connection_check_interval set, hivesense at
 # hivemind's committed head and hivemind's context at HAF's head, but its
 # finalization marker at its seed 1: it must wait, naming why no end-of-sync
-# build may start, and build nothing; once the marker moves past 1 (the stack's
-# HAF is live, so hivemind is then live) it builds, not as an early build.
+# build may start, with hivesense's finalizing flag set (on a HAF that has it),
+# and build nothing; once the marker moves past 1 (the stack's HAF is live, so
+# hivemind is then live) it builds, not as an early build, and clears the flag.
 # hivemind's marker and context block are put back afterwards, pass or fail; the
 # index is left built.
 caught_up_index_build_check() (
-    local saved head block name log="$out/index_build_caught_up.log" pid built rc=0
+    local saved head block name log="$out/index_build_caught_up.log" pid built flag=false got rc=0
     saved="$(query "select (select last_completed_block_num from hivemind_app.hive_state) || ',' || current_block_num
                       from hafd.contexts where name = 'hivemind_app'")" || exit 1
     head="$(query "select coalesce(consistent_block, 0) from hafd.hive_state")" || exit 1
@@ -1152,6 +1154,16 @@ caught_up_index_build_check() (
                update hafd.contexts set current_block_num = ${saved#*,} where name = 'hivemind_app'" > /dev/null
     }
     trap 'restore_hivemind_state || exit 1' EXIT
+    [ "$(query "select exists (select 1 from information_schema.columns
+                                where table_schema = 'hafd' and table_name = 'contexts' and column_name = 'is_finalizing')")" = t ] \
+        && flag=true
+    finalizing() {
+        if $flag; then
+            query "select is_finalizing from hafd.contexts where name = 'hivesense_app'"
+        else
+            echo "$1"
+        fi
+    }
     name="$(query "select hivesense_app.get_hnsw_index_name()")" || exit 1
     query "drop index if exists hivesense_app.$name;
            update hivemind_app.hive_state set last_completed_block_num = 1;
@@ -1163,6 +1175,7 @@ caught_up_index_build_check() (
     pid=$!
     sleep 15
     built="$(query "select to_regclass('hivesense_app.$name') is not null")" || exit 1
+    got="$(finalizing t)" || exit 1
     if ! grep -qF "no end-of-sync build: HAF is live and hivemind is not: hivemind has not completed its first massive-sync finalization" "$log"; then
         cat "$log"
         echo "FAIL: with hivemind's finalization marker at 1, ensure_indexes_are_created($block) did not log why no end-of-sync build may start"
@@ -1170,8 +1183,11 @@ caught_up_index_build_check() (
     elif [ "$built" != f ]; then
         echo "FAIL: ensure_indexes_are_created($block) built the HNSW index before hivemind's first finalization"
         rc=1
+    elif [ "$got" != t ]; then
+        echo "FAIL: ensure_indexes_are_created($block) waits for hivemind's first finalization without hivesense's finalizing flag set (is_finalizing = '$got')"
+        rc=1
     else
-        echo "ok: ensure_indexes_are_created(<block>) waits for hivemind's first finalization"
+        echo "ok: ensure_indexes_are_created(<block>) waits for hivemind's first finalization, finalizing flag set ($flag: the HAF has it)"
     fi
 
     query "update hivemind_app.hive_state set last_completed_block_num = greatest($head, 2)" > /dev/null || exit 1
@@ -1183,8 +1199,11 @@ caught_up_index_build_check() (
     elif grep -qF "early" "$log"; then
         echo "FAIL: ensure_indexes_are_created($block) built as an early build"
         rc=1
+    elif [ "$(finalizing f)" != f ]; then
+        echo "FAIL: ensure_indexes_are_created($block) left hivesense's finalizing flag set after its build"
+        rc=1
     else
-        echo "ok: ensure_indexes_are_created(<block>) builds once hivemind has finalized, not as an early build"
+        echo "ok: ensure_indexes_are_created(<block>) builds once hivemind has finalized, not as an early build, finalizing flag cleared"
     fi
     exit "$rc"
 )

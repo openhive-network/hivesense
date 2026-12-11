@@ -262,9 +262,12 @@ its indexes, an application's finalization: they take the parallel workers and t
 runs a `CREATE INDEX CONCURRENTLY` already started (the build's snapshot would hold it at its wait phases for the whole
 build), or while fewer than `--hnsw-min-build-workers` (default 8) parallel workers are free (`max_parallel_workers`
 less the running ones). That floor is capped at the workers the build requests, and is 0 for a table pgvector builds
-without workers (below `min_parallel_table_scan_size`). The wait notice names what it waits for. The flag is cleared
-once the build ends, however it ends, while the procedure waits for any other reason, and when the block processor
-or the syncer starts. PostgreSQL allots a build its parallel workers only when it launches, so about 60 s into each
+without workers (below `min_parallel_table_scan_size`). The wait notice names what it waits for. The end-of-sync `CALL`
+sets the flag as soon as it starts waiting and holds it through every wait above (hivemind's finalization and
+compaction included), so that no registered `CREATE INDEX CONCURRENTLY` starts beside hivemind's compaction or ahead of
+the build; the others set it only once they wait for the host alone. The flag is cleared once the build ends, however
+it ends, while an early build or one with hivemind live waits for any other reason, and when the block processor or
+the syncer starts. PostgreSQL allots a build its parallel workers only when it launches, so about 60 s into each
 build the watchdog counts the workers it launched (`hivesense_app.verify_index_build_workers()`) and logs them, and
 cancels a build short of the floor; a cancelled build is no error: the procedure waits again and rebuilds.
 Once a build ends, the running block processor or syncer decides afresh from the database: an index that is missing
