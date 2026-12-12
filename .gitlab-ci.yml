@@ -176,6 +176,7 @@ find_haf_image:
     expire_in: 1 day
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 # Note: prepare_haf_image is no longer needed - we use pre-built images from
 # the HAF registry via find_haf_image job. The .prepare_haf_image template is
@@ -205,6 +206,7 @@ build_images:
     $CI_PROJECT_DIR/scripts/build_images.sh --push --tag="$HIVESENSE_CI_IMAGE_TAG"
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 # Publish to registry.hive.blog on protected tags only
 # Uses pull/retag/push pattern - no rebuild
@@ -517,3 +519,4 @@ sync:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
