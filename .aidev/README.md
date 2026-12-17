@@ -131,11 +131,12 @@ which is what `docker compose up --wait` waits for. About 30 s on a warm host.
 the hivemind of `x-hivemind-votes-mode-image`, whose `create_bridge_post_object`
 has `_votes_mode` (hivemind d87d0e714), for the `votes-mode` check; `ready` also
 waits for its hivemind install. The main `haf` keeps the release hivemind, so
-`embed-search` still covers the full-post endpoints on a hivemind without the mode. No
-hivemind release has it yet: the pin is a develop build (hivemind develop
-`9c1687d2`), pinned as `pin-9c1687d2` for the reason the HAF pin is (below).
-Re-pin it to the first release that has `_votes_mode`; once `x-apps-release`
-reaches such a release, `haf` itself has it and the variant can go.
+`embed-search` still covers the full-post endpoints on a hivemind without the mode. The
+pin is release `1.28.11` (hivemind `b3353882b`), the first release with `_votes_mode`,
+as `repo:tag@sha256:<digest>`. It used to be a develop build pinned through its `pin-`
+tag, until the hivemind registry's cleanup deleted that tag, digest and all: a `pin-` tag is not guaranteed to survive cleanup, while release tags (`1.x`) are kept.
+Once `x-apps-release` reaches a release with `_votes_mode`, `haf` itself has it and
+the variant can go.
 
 `ollama`: CI's `hivesense/ollama:0.18.0` with CI's models pulled at build time,
 `all-minilm:l6-v2` and the slice-mode `hf.co/mixedbread-ai/mxbai-embed-xsmall-v1:F16`
@@ -164,8 +165,9 @@ the `quick` slot when `x-haf-upstream-branch` differs from `.gitlab-ci.yml`'s
 When it moves, re-pin all four images together: HAF to
 `registry.gitlab.syncad.com/hive/haf/testnet:pin-<new HAF commit, 8 chars>@<its linux/amd64
 digest>`, as `aidev image pin registry.gitlab.syncad.com/hive/haf/testnet:<commit>` prints it
-(the registry cleanup deletes a bare commit tag after 7 days, digest and all, and keeps
-`pin-` tags; the votes-mode hivemind is pinned the same way), with `x-haf-upstream-branch` set to the branch, the others to
+(the registry cleanup deletes a bare commit tag after 7 days, digest and all; a `pin-`
+tag is not guaranteed to survive it either, see `haf-votes-mode` above, so pin a release
+tag wherever a release has what the stack needs), with `x-haf-upstream-branch` set to the branch, the others to
 `<repo>:<release>@<digest>` with `x-apps-release` set to the release. (A newer HAF commit on the same
 branch isn't detected: that needs the registry.)
 
