@@ -9,7 +9,9 @@ COMPOSE_DIR="${SCRIPTPATH}/../../docker/ci"
 # After replaying a finite block_log with P2P disabled, hived never transitions
 # to live sync, so HAF's deferred indexes/FKs remain in 'missing' state.
 # This makes hive.is_instance_ready() return false, blocking all apps.
-# Restore them before waiting for apps to process blocks.
+# Restore them before waiting for apps to process blocks, but only once hived
+# has finished writing the replay: restoring an FK while its reindex dumper is
+# still inserting blocks makes the dumper fail and hived shut down.
 ensure_haf_indexes() {
     echo "Checking if HAF indexes need restoration..."
 
@@ -21,19 +23,12 @@ ensure_haf_indexes() {
         return
     fi
 
-    echo "Waiting for HAF events_queue to be populated..."
-    for attempt in $(seq 1 120); do
-        HAS_EVENTS=$($PSQL -t -A -c "SELECT EXISTS(SELECT 1 FROM hafd.events_queue);" 2>/dev/null || echo "")
-        if [ "$HAS_EVENTS" = "t" ]; then
-            echo "HAF events_queue populated (attempt $attempt)."
-            break
-        fi
-        if [ "$attempt" -eq 120 ]; then
-            echo "ERROR: Timed out waiting for HAF events_queue"
-            exit 1
-        fi
-        sleep 5
-    done
+    wait_for_haf_replay_end
+    READY=$($PSQL -t -A -c "SELECT hive.is_instance_ready();" 2>/dev/null || echo "")
+    if [ "$READY" = "t" ]; then
+        echo "HAF restored its indexes itself, skipping."
+        return
+    fi
 
     echo "Restoring HAF indexes..."
     $PSQL -c "SELECT hive.enable_indexes_of_irreversible();"
@@ -51,6 +46,48 @@ ensure_haf_indexes() {
         exit 1
     fi
     echo "HAF indexes restored successfully."
+}
+
+# hived flushes and stops its replay dumper before it moves hafd.hive_state.state
+# off START/REINDEX_WAIT/REINDEX. On entering P2P it then re-runs
+# hive.disable_fk_of_irreversible()/hive.disable_indexes_of_irreversible(), so the
+# state must hold, with neither of those running, for a few polls before the
+# caller may restore anything.
+wait_for_haf_replay_end() {
+    echo "Waiting for HAF to finish replaying the block_log..."
+    STATE_COMMAND="SELECT state FROM hafd.hive_state;"
+    DROPPING_COMMAND="SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state <> 'idle' AND query ~ 'hive\\.disable_(fk|indexes)_of_irreversible');"
+    settled=0
+    for attempt in $(seq 1 720); do
+        READY=$($PSQL -t -A -c "SELECT hive.is_instance_ready();" 2>/dev/null || echo "")
+        if [ "$READY" = "t" ]; then
+            return
+        fi
+        STATE=$($PSQL -t -A -c "$STATE_COMMAND" 2>/dev/null || echo "")
+        case "$STATE" in
+            WAIT|P2P|LIVE)
+                DROPPING=$($PSQL -t -A -c "$DROPPING_COMMAND" 2>/dev/null || echo "")
+                if [ "$DROPPING" = "f" ]; then
+                    settled=$((settled+1))
+                else
+                    settled=0
+                fi
+                ;;
+            *)
+                settled=0
+                ;;
+        esac
+        if [ "$settled" -ge 3 ]; then
+            echo "HAF finished the replay (sync state ${STATE}, attempt $attempt)."
+            return
+        fi
+        if [ $((attempt % 6)) -eq 1 ]; then
+            echo "HAF sync state: '${STATE}', consistent block: $($PSQL -t -A -c "SELECT consistent_block FROM hafd.hive_state;" 2>/dev/null || echo "")"
+        fi
+        sleep 5
+    done
+    echo "ERROR: Timed out waiting for HAF to finish the replay (sync state '${STATE}')"
+    exit 1
 }
 
 wait_for_hivesense_startup() {
