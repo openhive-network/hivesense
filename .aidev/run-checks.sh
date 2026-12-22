@@ -25,6 +25,8 @@
 #                     tests/test_sync_chains.sql, tests/test_early_block_processing.sql,
 #                     tests/test_caught_up_index_build.sql, tests/test_index_build_gate.sql and
 #                     tests/test_deleted_posts.sql; then
+#                     tests/integration/grant_retry_test.sh (the install GRANTs on
+#                     hivesense_app against a concurrent ACL rewrite); then
 #                     .aidev/endpoint_volatility_check.sql (no VOLATILE function in
 #                     hivesense_endpoints) and root() by hivesense_user, read only
 #   - events-id       CI's events_id_test (#54): seed hafd.contexts.events_id = 0
@@ -277,6 +279,7 @@ install() {
     fi
     rm -f "$gate_log"
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f tests/test_deleted_posts.sql || return 1
+    bash tests/integration/grant_retry_test.sh "$ADMIN_URL" || return 1
     psql "$ADMIN_URL" -v ON_ERROR_STOP=on -f .aidev/endpoint_volatility_check.sql || return 1
     # As PostgREST runs a GET: the API role, in a read-only transaction.
     psql "$HIVESENSE_TEST_USER_URL" -v ON_ERROR_STOP=on -Atc "begin read only" \

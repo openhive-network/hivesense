@@ -164,8 +164,8 @@ BEGIN
   CREATE INDEX IF NOT EXISTS posts_vectors_sync_seq_post_id_idx ON hivesense_app.posts_vectors(sync_seq, post_id);
 
   -- the current version of sqlfluff doesn't understand 'GRANT MAINTAIN'
-  EXECUTE format( 'GRANT MAINTAIN ON ALL TABLES IN SCHEMA %s TO hived_group' , __schema_name );
-  EXECUTE format( 'GRANT ALL ON SCHEMA %s TO hived_group' , __schema_name );
+  PERFORM hivesense_app.grant_with_retry(format( 'GRANT MAINTAIN ON ALL TABLES IN SCHEMA %s TO hived_group' , __schema_name ));
+  PERFORM hivesense_app.grant_with_retry(format( 'GRANT ALL ON SCHEMA %s TO hived_group' , __schema_name ));
 
   END
 $BODY$;
